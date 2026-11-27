@@ -1347,7 +1347,7 @@ Lecker;อร่อย;a-roi;Essen & Trinken;อาหารนี้อร่�
             <div>
               <p className="text-sm font-medium text-white">Umschrift standardmäßig verbergen</p>
               <p className="text-xs text-[#8E8E93]">
-                Erzwingt das Lesen echter Thai-Schriftzeichen
+                Erzwingt das Lesen echter Thai-Schriftzeichen (Silben-Töne bleiben sichtbar)
               </p>
             </div>
             <button

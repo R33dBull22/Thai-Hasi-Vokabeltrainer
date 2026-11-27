@@ -509,6 +509,180 @@ export function evaluateInput(
   }
 }
 
+interface DiffSegment {
+  text: string;
+  status: 'match' | 'wrong' | 'neutral';
+}
+
+function segmentGraphemes(text: string): string[] {
+  if (!text) return [];
+  if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
+    try {
+      const segmenter = new Intl.Segmenter('th', { granularity: 'grapheme' });
+      return Array.from(segmenter.segment(text)).map((s) => s.segment);
+    } catch {
+      // Fallback below
+    }
+  }
+  const matches = text.match(/[\s\S][\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]*/g);
+  return matches || Array.from(text);
+}
+
+function normalizeLatinChar(ch: string): string {
+  return ch
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f\u02B0-\u02FF\u00B4]/g, '');
+}
+
+function computeGraphemeDiff(
+  targetText: string,
+  userText: string,
+  isThaiMode: boolean
+): {
+  targetSegments: DiffSegment[];
+  userSegments: DiffSegment[];
+  matchCount: number;
+} {
+  const targetClusters = segmentGraphemes(targetText);
+  const userClusters = segmentGraphemes(userText);
+
+  const isNeutral = (g: string) =>
+    isThaiMode ? /^\s+$/.test(g) : /^[\s\-.,\/#!$%\^&\*;:{}=_`~()?"'«»]+$/.test(g);
+
+  const norm = (g: string) =>
+    isThaiMode ? canonicalizeThaiString(g) : normalizeLatinChar(g);
+
+  const targetActiveIndices: number[] = [];
+  targetClusters.forEach((g, idx) => {
+    if (!isNeutral(g) && norm(g)) targetActiveIndices.push(idx);
+  });
+
+  const userActiveIndices: number[] = [];
+  userClusters.forEach((g, idx) => {
+    if (!isNeutral(g) && norm(g)) userActiveIndices.push(idx);
+  });
+
+  const m = targetActiveIndices.length;
+  const n = userActiveIndices.length;
+
+  if (m === 0 || n === 0 || m > 120 || n > 120) {
+    return {
+      targetSegments: targetClusters.map((text) => ({
+        text,
+        status: isNeutral(text) ? 'neutral' : 'wrong',
+      })),
+      userSegments: userClusters.map((text) => ({
+        text,
+        status: isNeutral(text) ? 'neutral' : 'wrong',
+      })),
+      matchCount: 0,
+    };
+  }
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = 1; i <= m; i++) {
+    const tVal = norm(targetClusters[targetActiveIndices[i - 1]]);
+    for (let j = 1; j <= n; j++) {
+      const uVal = norm(userClusters[userActiveIndices[j - 1]]);
+      if (tVal === uVal) {
+        dp[i][j] = dp[i - 1][j - 1] + 1;
+      } else {
+        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
+      }
+    }
+  }
+
+  const targetMatchedActive = new Array<boolean>(m).fill(false);
+  const userMatchedActive = new Array<boolean>(n).fill(false);
+  let i = m;
+  let j = n;
+  while (i > 0 && j > 0) {
+    const tVal = norm(targetClusters[targetActiveIndices[i - 1]]);
+    const uVal = norm(userClusters[userActiveIndices[j - 1]]);
+    if (tVal === uVal) {
+      targetMatchedActive[i - 1] = true;
+      userMatchedActive[j - 1] = true;
+      i--;
+      j--;
+    } else if (dp[i - 1][j] >= dp[i][j - 1]) {
+      i--;
+    } else {
+      j--;
+    }
+  }
+
+  const targetMatchedCluster = new Set<number>();
+  targetActiveIndices.forEach((clusterIdx, activeIdx) => {
+    if (targetMatchedActive[activeIdx]) targetMatchedCluster.add(clusterIdx);
+  });
+
+  const userMatchedCluster = new Set<number>();
+  userActiveIndices.forEach((clusterIdx, activeIdx) => {
+    if (userMatchedActive[activeIdx]) userMatchedCluster.add(clusterIdx);
+  });
+
+  return {
+    targetSegments: targetClusters.map((text, idx) => ({
+      text,
+      status: isNeutral(text) ? 'neutral' : targetMatchedCluster.has(idx) ? 'match' : 'wrong',
+    })),
+    userSegments: userClusters.map((text, idx) => ({
+      text,
+      status: isNeutral(text) ? 'neutral' : userMatchedCluster.has(idx) ? 'match' : 'wrong',
+    })),
+    matchCount: dp[m][n],
+  };
+}
+
+function getBestCandidateDiff(
+  targetRaw: string,
+  userRaw: string,
+  isThaiMode: boolean
+) {
+  const cleanUser = isThaiMode ? canonicalizeThaiString(userRaw) : userRaw.trim();
+  const rawTrimmed = isThaiMode ? canonicalizeThaiString(targetRaw) : targetRaw.trim();
+  const withoutParens = (isThaiMode
+    ? canonicalizeThaiString(targetRaw.replace(/[\(\[\{（【][^\)\]\}）】]*[\)\]\}）】]/g, ' '))
+    : targetRaw.replace(/[\(\[\{（【][^\)\]\}）】]*[\)\]\}）】]/g, ' ').trim());
+
+  const candidateSet = new Set<string>();
+  if (rawTrimmed) candidateSet.add(rawTrimmed);
+  if (withoutParens) candidateSet.add(withoutParens);
+  targetRaw.split(/[\/,;+&|\n]/).forEach((part) => {
+    const c = isThaiMode ? canonicalizeThaiString(part) : part.trim();
+    if (c) candidateSet.add(c);
+  });
+  if (withoutParens) {
+    withoutParens.split(/[\/,;+&|\n]/).forEach((part) => {
+      const c = isThaiMode ? canonicalizeThaiString(part) : part.trim();
+      if (c) candidateSet.add(c);
+    });
+  }
+
+  const candidates = Array.from(candidateSet);
+  let bestCandidate = rawTrimmed;
+  let bestDiff = computeGraphemeDiff(rawTrimmed, cleanUser, isThaiMode);
+  let bestScore = -Infinity;
+
+  for (const cand of candidates) {
+    const diff = computeGraphemeDiff(cand, cleanUser, isThaiMode);
+    const lenDiff = Math.abs(segmentGraphemes(cand).length - segmentGraphemes(cleanUser).length);
+    const score = diff.matchCount * 10 - lenDiff + (cand === rawTrimmed ? 0.5 : 0);
+    if (diff.matchCount > 0 && score > bestScore) {
+      bestScore = score;
+      bestCandidate = cand;
+      bestDiff = diff;
+    }
+  }
+
+  return {
+    bestCandidate,
+    usedFullTarget: bestCandidate === rawTrimmed,
+    ...bestDiff,
+  };
+}
+
 export const StudySession: React.FC<StudySessionProps> = ({
   cards: initialCards,
   mode,
@@ -1326,15 +1500,14 @@ export const StudySession: React.FC<StudySessionProps> = ({
                           {displayRom}
                         </p>
                       )}
-                      {!hideRomanization && (
-                        <div className="flex justify-center mt-2">
-                          <ToneVisualizer
-                            romanization={displayRom}
-                            thai={vocab.thai}
-                            compact
-                          />
-                        </div>
-                      )}
+                      <div className="flex justify-center mt-2">
+                        <ToneVisualizer
+                          romanization={displayRom}
+                          thai={vocab.thai}
+                          compact
+                          hideRomanization={hideRomanization}
+                        />
+                      </div>
                     </>
                   );
                 })()}
@@ -1342,185 +1515,280 @@ export const StudySession: React.FC<StudySessionProps> = ({
             )}
 
             {/* Revealed / Evaluated Solution */}
-            {isRevealed && (
-              <div className="mt-4 pt-4 border-t border-[#3A3A3D]/70 animate-in fade-in duration-200">
-                {/* 1. Solution & Translation (kept together!) */}
-                {isDeToThai ? (
-                  <div className="text-center">
-                    {isEvaluated && isTyping && (
-                      <span className="text-[10px] uppercase font-bold text-[#8E8E93] tracking-wider block mb-1">
-                        Richtige Lösung
-                      </span>
-                    )}
-                    <h3 className={`text-3xl sm:text-4xl ${activeFontClass} font-semibold text-white tracking-normal mb-1`}>
-                      <ThaiColorWord text={vocab.thai} enabled={colorCodingEnabled} />
-                    </h3>
-                    {(() => {
-                      const displayRom = getEffectiveRomanization(vocab.thai, vocab.romanization);
-                      return (
-                        <>
-                          {!hideRomanization && displayRom && (
-                            <p className="text-base text-[#FF7A00] font-medium tracking-wide">
-                              {displayRom}
-                            </p>
-                          )}
-                          {!hideRomanization && (
-                            <div className="flex justify-center mt-2">
-                              <ToneVisualizer
-                                romanization={displayRom}
-                                thai={vocab.thai}
-                                showHelpIcon
-                              />
-                            </div>
-                          )}
-                        </>
-                      );
-                    })()}
-                    {consonantInfo && isAlphabetCard && !hideRomanization && (
-                      <div className="mt-2.5 inline-flex flex-wrap items-center justify-center gap-2 px-3 py-1 rounded-xl bg-[#202022] border border-[#323236] text-xs text-[#D1D1D6]">
-                        <span className="text-[#8E8E93] text-[11px]">Name:</span>
-                        <span className={`${activeFontClass} text-white font-bold`}>{consonantInfo.nameThai}</span>
-                        <span className="text-[#52525B]">·</span>
-                        <span className="text-[#8E8E93] text-[11px]">An:</span>
-                        <span className="font-mono text-amber-300 font-semibold text-[11px]">{consonantInfo.initialSound}</span>
-                        <span className="text-[#52525B]">·</span>
-                        <span className="text-[#8E8E93] text-[11px]">Aus:</span>
-                        <span className="font-mono text-amber-300 font-semibold text-[11px]">{consonantInfo.finalSound}</span>
-                        <span className="text-[#52525B]">·</span>
-                        <span className={`text-[11px] font-semibold ${CONSONANT_CLASS_CONFIG[consonantInfo.class].colorClass}`}>
-                          {CONSONANT_CLASS_CONFIG[consonantInfo.class].labelGerman}
-                        </span>
-                      </div>
-                    )}
-                    {/* Audio button for Thai pronunciation */}
-                    <div className="flex items-center justify-center gap-3 mt-2">
-                      <button
-                        type="button"
-                        onClick={effectiveAudioEnabled ? handlePlayAudio : handleToggleAudio}
-                        className={`p-1.5 rounded-full transition-colors ${
-                          effectiveAudioEnabled
-                            ? 'bg-[#323236] text-[#D1D1D6] hover:text-white hover:bg-[#3E3E42]'
-                            : 'bg-[#2C2C2E]/70 text-[#71717A] hover:text-[#FF7A00]'
-                        }`}
-                        title={
-                          effectiveAudioEnabled
-                            ? 'Aussprache anhören'
-                            : 'Aussprache deaktiviert (antippen zum Aktivieren)'
-                        }
-                      >
-                        {effectiveAudioEnabled ? (
-                          <Volume2 className="w-4 h-4" />
-                        ) : (
-                          <VolumeX className="w-4 h-4" />
-                        )}
-                      </button>
-                      {isEvaluated && !isTyping && (
-                        <span className="text-xl" title={isTypingCorrect ? 'Richtig' : 'Abweichung'}>
-                          {isTypingCorrect ? '😊' : '☹️'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="text-center">
-                    {isEvaluated && isTyping && (
-                      <span className="text-[10px] uppercase font-bold text-[#8E8E93] tracking-wider block mb-1">
-                        Richtige Lösung
-                      </span>
-                    )}
-                    <h3 className="text-2xl sm:text-3xl font-bold text-white mb-1">
-                      {vocab.german}
-                    </h3>
-                    {consonantInfo && isAlphabetCard && !hideRomanization && (
-                      <div className="mt-2.5 inline-flex flex-wrap items-center justify-center gap-2 px-3 py-1 rounded-xl bg-[#202022] border border-[#323236] text-xs text-[#D1D1D6]">
-                        <span className="text-[#8E8E93] text-[11px]">Name:</span>
-                        <span className={`${activeFontClass} text-white font-bold`}>{consonantInfo.nameThai}</span>
-                        <span className="text-[#52525B]">·</span>
-                        <span className="text-[#8E8E93] text-[11px]">An:</span>
-                        <span className="font-mono text-amber-300 font-semibold text-[11px]">{consonantInfo.initialSound}</span>
-                        <span className="text-[#52525B]">·</span>
-                        <span className="text-[#8E8E93] text-[11px]">Aus:</span>
-                        <span className="font-mono text-amber-300 font-semibold text-[11px]">{consonantInfo.finalSound}</span>
-                        <span className="text-[#52525B]">·</span>
-                        <span className={`text-[11px] font-semibold ${CONSONANT_CLASS_CONFIG[consonantInfo.class].colorClass}`}>
-                          {CONSONANT_CLASS_CONFIG[consonantInfo.class].labelGerman}
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex items-center justify-center gap-3 mt-2">
-                      <button
-                        type="button"
-                        onClick={effectiveAudioEnabled ? handlePlayAudio : handleToggleAudio}
-                        className={`p-1.5 rounded-full transition-colors ${
-                          effectiveAudioEnabled
-                            ? 'bg-[#323236] text-[#D1D1D6] hover:text-white hover:bg-[#3E3E42]'
-                            : 'bg-[#2C2C2E]/70 text-[#71717A] hover:text-[#FF7A00]'
-                        }`}
-                        title={
-                          effectiveAudioEnabled
-                            ? 'Aussprache anhören'
-                            : 'Aussprache deaktiviert (antippen zum Aktivieren)'
-                        }
-                      >
-                        {effectiveAudioEnabled ? (
-                          <Volume2 className="w-4 h-4" />
-                        ) : (
-                          <VolumeX className="w-4 h-4" />
-                        )}
-                      </button>
-                      {isEvaluated && !isTyping && (
-                        <span className="text-xl" title={isTypingCorrect ? 'Richtig' : 'Abweichung'}>
-                          {isTypingCorrect ? '😊' : '☹️'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )}
+            {isRevealed && (() => {
+              const displayRom = getEffectiveRomanization(vocab.thai, vocab.romanization);
+              const trimmedUser = userInput.trim();
+              const userIsThai = /[ก-๙]/.test(trimmedUser);
+              const showWrongDiff = isEvaluated && isTyping && !isTypingCorrect && Boolean(trimmedUser);
 
-                {/* 2. User's typed input during evaluation (stands BELOW the solution, centered, same font size) */}
-                {isEvaluated && isTyping && (
-                  <div className="mt-3.5 pt-3 border-t border-[#3A3A3D]/50 text-center">
-                    <div className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full text-xs font-semibold mb-1.5 bg-[#202022] border border-[#3A3A3D]">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#8E8E93]">
-                        Deine Eingabe
-                      </span>
-                      <span className="text-[#8E8E93]">·</span>
-                      {isTypingCorrect ? (
-                        <span className="text-emerald-400 flex items-center gap-1 font-semibold text-xs">
+              const activeDiff = showWrongDiff
+                ? userIsThai
+                  ? getBestCandidateDiff(vocab.thai, trimmedUser, true)
+                  : displayRom
+                  ? getBestCandidateDiff(displayRom, trimmedUser, false)
+                  : null
+                : null;
+
+              const hasPartialThaiMatch = Boolean(
+                showWrongDiff && userIsThai && activeDiff && activeDiff.matchCount > 0
+              );
+              const hasPartialRomMatch = Boolean(
+                showWrongDiff && !userIsThai && activeDiff && activeDiff.matchCount > 0
+              );
+
+              return (
+                <div className="mt-4 pt-4 border-t border-[#3A3A3D]/70 animate-in fade-in duration-200 space-y-3">
+                  {/* 1. Solution & Translation (kept together, highlighted green as the correct part!) */}
+                  <div className="rounded-2xl p-3 bg-emerald-500/10 border border-emerald-500/30 text-center">
+                    {isDeToThai ? (
+                      <div>
+                        <span className="inline-flex items-center gap-1 text-[10px] uppercase font-bold text-emerald-400 tracking-wider mb-1">
                           <CheckCircle2 className="w-3 h-3" />
-                          <span>Richtig</span>
-                          <span>😊</span>
+                          <span>Richtige Lösung</span>
                         </span>
-                      ) : (
-                        <span className="text-[#FFA040] flex items-center gap-1 font-semibold text-xs">
-                          <XCircle className="w-3 h-3" />
-                          <span>Abweichung</span>
-                          <span>☹️</span>
+                        <h3 className={`text-3xl sm:text-4xl ${activeFontClass} font-semibold text-white tracking-normal mb-1`}>
+                          {hasPartialThaiMatch && activeDiff ? (
+                            activeDiff.usedFullTarget ? (
+                              activeDiff.targetSegments.map((seg, idx) => (
+                                <span
+                                  key={idx}
+                                  className={
+                                    seg.status === 'match'
+                                      ? 'text-emerald-400'
+                                      : seg.status === 'wrong'
+                                      ? 'text-rose-400 underline decoration-rose-500/70 decoration-2 underline-offset-4'
+                                      : 'text-white'
+                                  }
+                                >
+                                  {seg.text}
+                                </span>
+                              ))
+                            ) : (
+                              <>
+                                {activeDiff.targetSegments.map((seg, idx) => (
+                                  <span
+                                    key={idx}
+                                    className={
+                                      seg.status === 'match'
+                                        ? 'text-emerald-400'
+                                        : seg.status === 'wrong'
+                                        ? 'text-rose-400 underline decoration-rose-500/70 decoration-2 underline-offset-4'
+                                        : 'text-white'
+                                    }
+                                  >
+                                    {seg.text}
+                                  </span>
+                                ))}
+                                <span className="block text-xs text-[#8E8E93] font-normal mt-1">
+                                  ({vocab.thai})
+                                </span>
+                              </>
+                            )
+                          ) : (
+                            <ThaiColorWord
+                              text={vocab.thai}
+                              enabled={colorCodingEnabled}
+                              className={colorCodingEnabled ? '' : 'text-emerald-300'}
+                            />
+                          )}
+                        </h3>
+                        {!hideRomanization && displayRom && (
+                          <p className="text-base text-[#FF7A00] font-medium tracking-wide">
+                            {hasPartialRomMatch && activeDiff && activeDiff.usedFullTarget
+                              ? activeDiff.targetSegments.map((seg, idx) => (
+                                  <span
+                                    key={idx}
+                                    className={
+                                      seg.status === 'match'
+                                        ? 'text-emerald-400'
+                                        : seg.status === 'wrong'
+                                        ? 'text-rose-400 underline decoration-rose-500/70 decoration-2 underline-offset-4'
+                                        : 'text-[#8E8E93]'
+                                    }
+                                  >
+                                    {seg.text}
+                                  </span>
+                                ))
+                              : displayRom}
+                          </p>
+                        )}
+                        <div className="flex justify-center mt-2">
+                          <ToneVisualizer
+                            romanization={displayRom}
+                            thai={vocab.thai}
+                            showHelpIcon
+                            hideRomanization={hideRomanization}
+                          />
+                        </div>
+                        {consonantInfo && isAlphabetCard && !hideRomanization && (
+                          <div className="mt-2.5 inline-flex flex-wrap items-center justify-center gap-2 px-3 py-1 rounded-xl bg-[#202022] border border-[#323236] text-xs text-[#D1D1D6]">
+                            <span className="text-[#8E8E93] text-[11px]">Name:</span>
+                            <span className={`${activeFontClass} text-white font-bold`}>{consonantInfo.nameThai}</span>
+                            <span className="text-[#52525B]">·</span>
+                            <span className="text-[#8E8E93] text-[11px]">An:</span>
+                            <span className="font-mono text-amber-300 font-semibold text-[11px]">{consonantInfo.initialSound}</span>
+                            <span className="text-[#52525B]">·</span>
+                            <span className="text-[#8E8E93] text-[11px]">Aus:</span>
+                            <span className="font-mono text-amber-300 font-semibold text-[11px]">{consonantInfo.finalSound}</span>
+                            <span className="text-[#52525B]">·</span>
+                            <span className={`text-[11px] font-semibold ${CONSONANT_CLASS_CONFIG[consonantInfo.class].colorClass}`}>
+                              {CONSONANT_CLASS_CONFIG[consonantInfo.class].labelGerman}
+                            </span>
+                          </div>
+                        )}
+                        {/* Audio button for Thai pronunciation */}
+                        <div className="flex items-center justify-center gap-3 mt-2">
+                          <button
+                            type="button"
+                            onClick={effectiveAudioEnabled ? handlePlayAudio : handleToggleAudio}
+                            className={`p-1.5 rounded-full transition-colors ${
+                              effectiveAudioEnabled
+                                ? 'bg-[#323236] text-[#D1D1D6] hover:text-white hover:bg-[#3E3E42]'
+                                : 'bg-[#2C2C2E]/70 text-[#71717A] hover:text-[#FF7A00]'
+                            }`}
+                            title={
+                              effectiveAudioEnabled
+                                ? 'Aussprache anhören'
+                                : 'Aussprache deaktiviert (antippen zum Aktivieren)'
+                            }
+                          >
+                            {effectiveAudioEnabled ? (
+                              <Volume2 className="w-4 h-4" />
+                            ) : (
+                              <VolumeX className="w-4 h-4" />
+                            )}
+                          </button>
+                          {isEvaluated && !isTyping && (
+                            <span className="text-xl" title={isTypingCorrect ? 'Richtig' : 'Abweichung'}>
+                              {isTypingCorrect ? '😊' : '☹️'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <span className="inline-flex items-center gap-1 text-[10px] uppercase font-bold text-emerald-400 tracking-wider mb-1">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>Richtige Lösung</span>
                         </span>
-                      )}
-                    </div>
+                        <h3 className="text-2xl sm:text-3xl font-bold text-emerald-300 mb-1">
+                          {vocab.german}
+                        </h3>
+                        {consonantInfo && isAlphabetCard && !hideRomanization && (
+                          <div className="mt-2.5 inline-flex flex-wrap items-center justify-center gap-2 px-3 py-1 rounded-xl bg-[#202022] border border-[#323236] text-xs text-[#D1D1D6]">
+                            <span className="text-[#8E8E93] text-[11px]">Name:</span>
+                            <span className={`${activeFontClass} text-white font-bold`}>{consonantInfo.nameThai}</span>
+                            <span className="text-[#52525B]">·</span>
+                            <span className="text-[#8E8E93] text-[11px]">An:</span>
+                            <span className="font-mono text-amber-300 font-semibold text-[11px]">{consonantInfo.initialSound}</span>
+                            <span className="text-[#52525B]">·</span>
+                            <span className="text-[#8E8E93] text-[11px]">Aus:</span>
+                            <span className="font-mono text-amber-300 font-semibold text-[11px]">{consonantInfo.finalSound}</span>
+                            <span className="text-[#52525B]">·</span>
+                            <span className={`text-[11px] font-semibold ${CONSONANT_CLASS_CONFIG[consonantInfo.class].colorClass}`}>
+                              {CONSONANT_CLASS_CONFIG[consonantInfo.class].labelGerman}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex items-center justify-center gap-3 mt-2">
+                          <button
+                            type="button"
+                            onClick={effectiveAudioEnabled ? handlePlayAudio : handleToggleAudio}
+                            className={`p-1.5 rounded-full transition-colors ${
+                              effectiveAudioEnabled
+                                ? 'bg-[#323236] text-[#D1D1D6] hover:text-white hover:bg-[#3E3E42]'
+                                : 'bg-[#2C2C2E]/70 text-[#71717A] hover:text-[#FF7A00]'
+                            }`}
+                            title={
+                              effectiveAudioEnabled
+                                ? 'Aussprache anhören'
+                                : 'Aussprache deaktiviert (antippen zum Aktivieren)'
+                            }
+                          >
+                            {effectiveAudioEnabled ? (
+                              <Volume2 className="w-4 h-4" />
+                            ) : (
+                              <VolumeX className="w-4 h-4" />
+                            )}
+                          </button>
+                          {isEvaluated && !isTyping && (
+                            <span className="text-xl" title={isTypingCorrect ? 'Richtig' : 'Abweichung'}>
+                              {isTypingCorrect ? '😊' : '☹️'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
-                    <div className={isTypingCorrect ? 'text-emerald-300' : 'text-[#FFA040]'}>
-                      <h3
-                        className={`${
-                          isDeToThai
-                            ? 'text-3xl sm:text-4xl font-thai font-semibold tracking-normal'
-                            : 'text-2xl sm:text-3xl font-bold'
-                        } break-all mb-0.5`}
-                      >
-                        {userInput.trim() ? (
-                          userInput
+                  {/* 2. User's typed input during evaluation (stands BELOW the solution, centered) */}
+                  {isEvaluated && isTyping && (
+                    <div
+                      className={`rounded-2xl p-3 border text-center ${
+                        isTypingCorrect
+                          ? 'bg-emerald-500/10 border-emerald-500/30'
+                          : 'bg-rose-500/10 border-rose-500/30'
+                      }`}
+                    >
+                      <div className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full text-xs font-semibold mb-1.5 bg-[#202022] border border-[#3A3A3D]">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-[#8E8E93]">
+                          Deine Eingabe
+                        </span>
+                        <span className="text-[#8E8E93]">·</span>
+                        {isTypingCorrect ? (
+                          <span className="text-emerald-400 flex items-center gap-1 font-semibold text-xs">
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>Richtig</span>
+                            <span>😊</span>
+                          </span>
                         ) : (
-                          <span className="text-[#71717A] italic text-base font-normal">
-                            (Keine Eingabe)
+                          <span className="text-rose-400 flex items-center gap-1 font-semibold text-xs">
+                            <XCircle className="w-3 h-3" />
+                            <span>Abweichung</span>
+                            <span>☹️</span>
                           </span>
                         )}
-                      </h3>
+                      </div>
+
+                      <div>
+                        <h3
+                          className={`${
+                            isDeToThai
+                              ? `text-3xl sm:text-4xl ${activeFontClass} font-semibold tracking-normal`
+                              : 'text-2xl sm:text-3xl font-bold'
+                          } break-all mb-0.5`}
+                        >
+                          {!trimmedUser ? (
+                            <span className="text-rose-400 italic text-base font-normal">
+                              (Keine Eingabe)
+                            </span>
+                          ) : isTypingCorrect ? (
+                            <span className="text-emerald-400">{userInput}</span>
+                          ) : activeDiff && activeDiff.matchCount > 0 ? (
+                            activeDiff.userSegments.map((seg, idx) => (
+                              <span
+                                key={idx}
+                                className={
+                                  seg.status === 'match'
+                                    ? 'text-emerald-400'
+                                    : seg.status === 'wrong'
+                                    ? 'text-rose-400 underline decoration-rose-500/70 decoration-2 underline-offset-4'
+                                    : 'text-[#8E8E93]'
+                                }
+                              >
+                                {seg.text}
+                              </span>
+                            ))
+                          ) : (
+                            <span className="text-rose-400">{userInput}</span>
+                          )}
+                        </h3>
+                      </div>
                     </div>
-                  </div>
-                )}
-              </div>
-            )}
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Example sentence if toggled via the speech bubble button */}
             {showExample && (vocab.exampleThai || vocab.exampleGerman) && (
@@ -1633,7 +1901,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
                 type="button"
                 onClick={() => handleRate(false)}
                 disabled={isSubmitting}
-                className="py-4 rounded-full bg-[#242426] border border-rose-500/40 text-rose-400 font-semibold text-sm hover:bg-[#2C2C2E] hover:border-rose-500 transition-colors active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer touch-manipulation"
+                className="py-4 rounded-full bg-rose-500/15 border border-rose-500/40 text-rose-300 font-semibold text-sm hover:bg-rose-500/25 hover:border-rose-500 transition-colors active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer touch-manipulation"
               >
                 <ArrowLeft className="w-4 h-4 text-rose-400 stroke-[2.5]" />
                 <span>Nicht gewusst</span>
@@ -1672,7 +1940,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
               type="button"
               onClick={() => handleRate(false)}
               disabled={isSubmitting}
-              className="py-4 rounded-full bg-[#242426] border border-rose-500/40 text-rose-400 font-semibold text-sm hover:bg-[#2C2C2E] hover:border-rose-500 transition-colors active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer touch-manipulation"
+              className="py-4 rounded-full bg-rose-500/15 border border-rose-500/40 text-rose-300 font-semibold text-sm hover:bg-rose-500/25 hover:border-rose-500 transition-colors active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer touch-manipulation"
             >
               <ArrowLeft className="w-4 h-4 text-rose-400 stroke-[2.5]" />
               <span>Nicht gewusst</span>

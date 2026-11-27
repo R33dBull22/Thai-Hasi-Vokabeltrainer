@@ -14,6 +14,7 @@ interface ToneVisualizerProps {
   thai?: string;
   compact?: boolean;
   showHelpIcon?: boolean;
+  hideRomanization?: boolean;
   className?: string;
 }
 
@@ -22,6 +23,7 @@ export const ToneVisualizer: React.FC<ToneVisualizerProps> = ({
   thai,
   compact = false,
   showHelpIcon = false,
+  hideRomanization = false,
   className = '',
 }) => {
   const [showExplanation, setShowExplanation] = useState(false);
@@ -53,7 +55,11 @@ export const ToneVisualizer: React.FC<ToneVisualizerProps> = ({
           <span
             key={`${s.syllable}-${idx}`}
             className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold border ${s.bgClass} ${s.colorClass} ${s.borderClass}`}
-            title={`${s.syllable}: ${s.toneName} (${s.toneSymbol})`}
+            title={
+              hideRomanization
+                ? `Silbe ${idx + 1}: ${s.toneName} (${s.toneSymbol})`
+                : `${s.syllable}: ${s.toneName} (${s.toneSymbol})`
+            }
           >
             <span>{s.toneSymbol}</span>
             <span className="text-[9px] opacity-80">{s.toneName}</span>
@@ -74,8 +80,13 @@ export const ToneVisualizer: React.FC<ToneVisualizerProps> = ({
             <div
               key={`${s.syllable}-${idx}`}
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium border ${s.bgClass} ${s.colorClass} ${s.borderClass}`}
+              title={
+                hideRomanization
+                  ? `Silbe ${idx + 1}: ${s.toneName} (${s.toneSymbol})`
+                  : `${s.syllable}: ${s.toneName} (${s.toneSymbol})`
+              }
             >
-              <span className="font-semibold">{s.syllable}</span>
+              {!hideRomanization && <span className="font-semibold">{s.syllable}</span>}
               <span className="text-[11px] font-bold opacity-90">{s.toneSymbol}</span>
               <span className="text-[10px] uppercase tracking-wider opacity-75">
                 {s.toneName}
