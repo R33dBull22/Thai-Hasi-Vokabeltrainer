@@ -23,6 +23,7 @@ import {
   GraduationCap,
   Zap,
   Snowflake,
+  Copy,
 } from 'lucide-react';
 import { Vocabulary, UserProgress, QueryDirection, ThaiFontStyle } from '../types/vocab';
 import {
@@ -791,11 +792,66 @@ export const StudySession: React.FC<StudySessionProps> = ({
   const [showExample, setShowExample] = useState(false);
   const [showCardMenu, setShowCardMenu] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [copiedTarget, setCopiedTarget] = useState<'question' | 'answer' | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const cardMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setShowCardMenu(false);
+    setCopiedTarget(null);
   }, [currentIndex]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyThai = async (target: 'question' | 'answer', e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    if (!vocab?.thai) return;
+
+    const textToCopy = vocab.thai;
+    let copied = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(textToCopy);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = textToCopy;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.top = '-9999px';
+        textarea.style.left = '-9999px';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setCopiedTarget(target);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedTarget(null);
+      }, 1800);
+    }
+  };
 
   useEffect(() => {
     if (!showCardMenu) return;
@@ -1488,7 +1544,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
               </div>
             ) : (
               <div>
-                <h2 className={`text-3xl sm:text-4xl ${activeFontClass} font-medium text-white tracking-normal leading-snug`}>
+                <h2 className={`text-3xl sm:text-4xl ${activeFontClass} font-medium text-white tracking-normal leading-snug select-text`}>
                   <ThaiColorWord text={vocab.thai} enabled={colorCodingEnabled} />
                 </h2>
                 {(() => {
@@ -1507,6 +1563,31 @@ export const StudySession: React.FC<StudySessionProps> = ({
                           compact
                           hideRomanization={hideRomanization}
                         />
+                      </div>
+                      <div className="flex justify-center mt-2.5">
+                        <button
+                          type="button"
+                          onClick={(e) => handleCopyThai('question', e)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer touch-manipulation ${
+                            copiedTarget === 'question'
+                              ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300'
+                              : 'bg-[#323236]/80 hover:bg-[#3E3E42] text-[#D1D1D6] hover:text-white border border-transparent'
+                          }`}
+                          title="Thai-Schrift kopieren"
+                          aria-label="Thai-Schrift kopieren"
+                        >
+                          {copiedTarget === 'question' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Kopiert!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Thai kopieren</span>
+                            </>
+                          )}
+                        </button>
                       </div>
                     </>
                   );
@@ -1546,7 +1627,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
                           <CheckCircle2 className="w-3 h-3" />
                           <span>Richtige Lösung</span>
                         </span>
-                        <h3 className={`text-3xl sm:text-4xl ${activeFontClass} font-semibold text-white tracking-normal mb-1`}>
+                        <h3 className={`text-3xl sm:text-4xl ${activeFontClass} font-semibold text-white tracking-normal mb-1 select-text`}>
                           {hasPartialThaiMatch && activeDiff ? (
                             activeDiff.usedFullTarget ? (
                               activeDiff.targetSegments.map((seg, idx) => (
@@ -1636,12 +1717,12 @@ export const StudySession: React.FC<StudySessionProps> = ({
                             </span>
                           </div>
                         )}
-                        {/* Audio button for Thai pronunciation */}
-                        <div className="flex items-center justify-center gap-3 mt-2">
+                        {/* Audio & Copy buttons for Thai pronunciation and script */}
+                        <div className="flex items-center justify-center gap-2.5 mt-2.5">
                           <button
                             type="button"
                             onClick={effectiveAudioEnabled ? handlePlayAudio : handleToggleAudio}
-                            className={`p-1.5 rounded-full transition-colors ${
+                            className={`p-1.5 rounded-full transition-colors cursor-pointer ${
                               effectiveAudioEnabled
                                 ? 'bg-[#323236] text-[#D1D1D6] hover:text-white hover:bg-[#3E3E42]'
                                 : 'bg-[#2C2C2E]/70 text-[#71717A] hover:text-[#FF7A00]'
@@ -1656,6 +1737,29 @@ export const StudySession: React.FC<StudySessionProps> = ({
                               <Volume2 className="w-4 h-4" />
                             ) : (
                               <VolumeX className="w-4 h-4" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => handleCopyThai('answer', e)}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer touch-manipulation ${
+                              copiedTarget === 'answer'
+                                ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300'
+                                : 'bg-[#323236] hover:bg-[#3E3E42] text-[#D1D1D6] hover:text-white border border-transparent'
+                            }`}
+                            title="Thai-Schrift kopieren"
+                            aria-label="Thai-Schrift kopieren"
+                          >
+                            {copiedTarget === 'answer' ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                <span>Kopiert!</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>Thai kopieren</span>
+                              </>
                             )}
                           </button>
                           {isEvaluated && !isTyping && (
@@ -1756,7 +1860,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
                             isDeToThai
                               ? `text-3xl sm:text-4xl ${activeFontClass} font-semibold tracking-normal`
                               : 'text-2xl sm:text-3xl font-bold'
-                          } break-all mb-0.5`}
+                          } break-all mb-0.5 select-text`}
                         >
                           {!trimmedUser ? (
                             <span className="text-rose-400 italic text-base font-normal">
