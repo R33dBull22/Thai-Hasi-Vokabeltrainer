@@ -16,12 +16,27 @@ import {
 import { auth, db, testConnection } from '../firebase/config';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
+import {
+  checkEnvAdminStatus,
+  getEmailDocId,
+  hashPasswordSecure,
+  verifyEnvAdminPasscode,
+  verifyPasswordSecure,
+} from '../utils/passwordCrypto';
 
 export const ADMIN_EMAILS = ['r33dbull33@gmail.com'];
 
-export function checkIsAdmin(email?: string | null): boolean {
+export function checkIsAdmin(
+  email?: string | null,
+  role?: string | null,
+  claimedAdminEmail?: string | null
+): boolean {
+  if (role === 'admin') return true;
   if (!email) return false;
-  return ADMIN_EMAILS.includes(email.trim().toLowerCase());
+  const normalized = email.trim().toLowerCase();
+  if (ADMIN_EMAILS.includes(normalized)) return true;
+  if (claimedAdminEmail && normalized === claimedAdminEmail.trim().toLowerCase()) return true;
+  return false;
 }
 
 export interface AuthUser {
@@ -31,6 +46,14 @@ export interface AuthUser {
   isAnonymous: boolean;
   photoURL?: string | null;
   isAdmin?: boolean;
+  role?: string;
+}
+
+export interface AdminClaimStatus {
+  loaded: boolean;
+  claimed: boolean;
+  adminEmail: string | null;
+  envAdminConfigured: boolean;
 }
 
 interface StoredAccount {
@@ -47,10 +70,12 @@ interface AuthContextType {
   loading: boolean;
   isGuest: boolean;
   isAdmin: boolean;
+  adminClaimStatus: AdminClaimStatus;
   loginWithGoogle: () => Promise<'popup' | 'redirect'>;
   loginWithGoogleRedirect: () => Promise<void>;
   loginWithEmail: (email: string, pass: string) => Promise<void>;
   registerWithEmail: (email: string, pass: string, registrationCode: string, displayName?: string) => Promise<void>;
+  claimAdminAccount: (email: string, pass: string, displayName?: string) => Promise<void>;
   resetPasswordDirect: (email: string, registrationCode: string, newPassword: string) => Promise<{ message: string }>;
   requestPasswordResetEmail: (email: string) => Promise<{ message: string }>;
   resetPasswordWithEmail: (email: string, registrationCode?: string, newPassword?: string) => Promise<{ method: 'firebase_email' | 'direct_reset'; message: string }>;
@@ -64,6 +89,7 @@ const LOCAL_ACCOUNTS_KEY = 'thai_hasis_accounts_v1';
 const LEGACY_ACCOUNTS_KEY = 'phase6_accounts_v1';
 const ACTIVE_SESSION_KEY = 'thai_hasis_active_user_v1';
 const LEGACY_SESSION_KEY = 'phase6_active_user_v1';
+const ADMIN_CLAIM_LOCAL_KEY = 'thai_hasis_admin_claim_v1';
 const GOOGLE_REDIRECT_PENDING_KEY = 'thai_hasis_google_redirect_pending';
 const GOOGLE_REDIRECT_FAILED_KEY = 'thai_hasis_google_redirect_failed';
 
@@ -155,30 +181,6 @@ export async function checkRegistrationCode(code: string): Promise<boolean> {
   return false;
 }
 
-async function hashPassword(password: string): Promise<string> {
-  try {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(`thai_hasis_salt_2026:${password}`);
-    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
-  } catch {
-    return btoa(`thai_hasis_${password}`);
-  }
-}
-
-async function getEmailDocId(email: string): Promise<string> {
-  try {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(email.trim().toLowerCase());
-    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    return 'u_' + hashArray.map((b) => b.toString(16).padStart(2, '0')).slice(0, 32).join('');
-  } catch {
-    return 'u_' + btoa(email.trim().toLowerCase()).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
-  }
-}
-
 function getStoredAccounts(): Record<string, StoredAccount> {
   try {
     const data = localStorage.getItem(LOCAL_ACCOUNTS_KEY) || localStorage.getItem(LEGACY_ACCOUNTS_KEY);
@@ -199,6 +201,29 @@ function saveStoredAccounts(accounts: Record<string, StoredAccount>) {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [adminClaimStatus, setAdminClaimStatus] = useState<AdminClaimStatus>(() => {
+    try {
+      const localClaim = localStorage.getItem(ADMIN_CLAIM_LOCAL_KEY);
+      if (localClaim) {
+        const parsed = JSON.parse(localClaim);
+        if (parsed?.claimed) {
+          return {
+            loaded: false,
+            claimed: true,
+            adminEmail: parsed.adminEmail || null,
+            envAdminConfigured: false,
+          };
+        }
+      }
+    } catch {}
+    return {
+      loaded: false,
+      claimed: false,
+      adminEmail: null,
+      envAdminConfigured: false,
+    };
+  });
+
   const [user, setUser] = useState<AuthUser | null>(() => {
     try {
       const stored = localStorage.getItem(ACTIVE_SESSION_KEY) || localStorage.getItem(LEGACY_SESSION_KEY);
@@ -207,7 +232,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (parsed && !parsed.isAnonymous) {
           return {
             ...parsed,
-            isAdmin: checkIsAdmin(parsed.email),
+            isAdmin: checkIsAdmin(parsed.email, parsed.role),
           };
         }
       }
@@ -221,9 +246,80 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let isMounted = true;
     let redirectSettled = false;
     let latestFirebaseUser: User | null | undefined = undefined;
+    let latestClaimedAdminEmail: string | null = adminClaimStatus.adminEmail;
 
     // Run connection test on boot
     testConnection().catch(() => {});
+
+    // Load one-time admin claim status + optional server env admin status
+    Promise.all([
+      getDoc(doc(db, 'admin_settings', 'admin_claim')).catch(() => null),
+      checkEnvAdminStatus().catch(() => false),
+    ]).then(([claimSnap, envAdminConfigured]) => {
+      if (!isMounted) return;
+      let claimed = false;
+      let adminEmail: string | null = null;
+      if (claimSnap && claimSnap.exists() && claimSnap.data()?.claimed === true) {
+        claimed = true;
+        adminEmail = (claimSnap.data()?.adminEmail || '').toLowerCase() || null;
+        try {
+          localStorage.setItem(
+            ADMIN_CLAIM_LOCAL_KEY,
+            JSON.stringify({ claimed: true, adminEmail })
+          );
+        } catch {}
+      } else {
+        try {
+          const localClaim = localStorage.getItem(ADMIN_CLAIM_LOCAL_KEY);
+          if (localClaim) {
+            const parsed = JSON.parse(localClaim);
+            if (parsed?.claimed) {
+              claimed = true;
+              adminEmail = parsed.adminEmail || null;
+            }
+          }
+        } catch {}
+      }
+
+      latestClaimedAdminEmail = adminEmail;
+      setAdminClaimStatus({
+        loaded: true,
+        claimed,
+        adminEmail,
+        envAdminConfigured: Boolean(envAdminConfigured),
+      });
+
+      setUser((prev) => {
+        if (!prev) return prev;
+        const nextIsAdmin = checkIsAdmin(prev.email, prev.role, adminEmail);
+        if (nextIsAdmin === prev.isAdmin) return prev;
+        const updated = { ...prev, isAdmin: nextIsAdmin };
+        try {
+          localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(updated));
+        } catch {}
+        return updated;
+      });
+    });
+
+    const syncUserRoleFromFirestore = async (targetUser: AuthUser) => {
+      if (!targetUser.email || checkIsAdmin(targetUser.email, targetUser.role, latestClaimedAdminEmail)) {
+        return;
+      }
+      try {
+        const docId = await getEmailDocId(targetUser.email);
+        const snap = await getDoc(doc(db, 'app_users', docId));
+        if (snap.exists() && snap.data()?.role === 'admin' && isMounted) {
+          setUser((prev) => {
+            if (!prev || prev.email?.toLowerCase() !== targetUser.email?.toLowerCase()) return prev;
+            const upgraded: AuthUser = { ...prev, role: 'admin', isAdmin: true };
+            try {
+              localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(upgraded));
+            } catch {}
+            return upgraded;
+          });
+        }
+      } catch {}
+    };
 
     const applyAuthState = (currentUser: User | null) => {
       if (!isMounted) return;
@@ -235,12 +331,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           displayName: currentUser.displayName,
           isAnonymous: false,
           photoURL: currentUser.photoURL,
-          isAdmin: checkIsAdmin(currentUser.email),
+          isAdmin: checkIsAdmin(currentUser.email, undefined, latestClaimedAdminEmail),
         };
         setUser(authUser);
         try {
           localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(authUser));
         } catch {}
+        syncUserRoleFromFirestore(authUser);
         setLoading(false);
         return;
       }
@@ -258,9 +355,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (parsed && !parsed.isAnonymous) {
             const enriched: AuthUser = {
               ...parsed,
-              isAdmin: checkIsAdmin(parsed.email),
+              isAdmin: checkIsAdmin(parsed.email, parsed.role, latestClaimedAdminEmail),
             };
             setUser(enriched);
+            syncUserRoleFromFirestore(enriched);
             setLoading(false);
             return;
           }
@@ -292,12 +390,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             displayName: result.user.displayName,
             isAnonymous: false,
             photoURL: result.user.photoURL,
-            isAdmin: checkIsAdmin(result.user.email),
+            isAdmin: checkIsAdmin(result.user.email, undefined, latestClaimedAdminEmail),
           };
           if (isMounted) {
             setAuthError(null);
             setUser(authUser);
           }
+          syncUserRoleFromFirestore(authUser);
           try {
             localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(authUser));
           } catch {}
@@ -387,7 +486,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(msg);
     }
 
-    const passwordHash = await hashPassword(cleanPass);
+    const passwordHash = await hashPasswordSecure(cleanPass);
     let uid = `usr_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
 
     // Try Firebase Auth
@@ -401,6 +500,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       console.info('Firebase registration falling back to local/cloud registry:', fbErr?.code || fbErr?.message);
     }
 
+    const role = checkIsAdmin(cleanEmail, undefined, adminClaimStatus.adminEmail) ? 'admin' : 'learner';
+
     // Save to local account registry
     const accounts = getStoredAccounts();
     const newAccount: StoredAccount = {
@@ -409,6 +510,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       displayName: finalDisplayName,
       passwordHash,
       createdAt: new Date().toISOString(),
+      role,
     };
     accounts[cleanEmail] = newAccount;
     saveStoredAccounts(accounts);
@@ -421,6 +523,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         email: cleanEmail,
         displayName: finalDisplayName,
         passwordHash,
+        role,
         createdAt: newAccount.createdAt,
         updatedAt: new Date().toISOString(),
       });
@@ -433,6 +536,149 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       email: cleanEmail,
       displayName: finalDisplayName,
       isAnonymous: false,
+      role,
+      isAdmin: checkIsAdmin(cleanEmail, role, adminClaimStatus.adminEmail),
+    };
+
+    setUser(authUser);
+    try {
+      localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(authUser));
+    } catch {}
+  };
+
+  const claimAdminAccount = async (
+    email: string,
+    pass: string,
+    displayName?: string
+  ) => {
+    setAuthError(null);
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanPass = pass.trim();
+    const finalDisplayName = displayName?.trim() || 'Super Admin';
+
+    if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
+      const msg = 'Bitte eine gültige E-Mail-Adresse eingeben.';
+      setAuthError(msg);
+      throw new Error(msg);
+    }
+
+    if (cleanPass.length < 6) {
+      const msg = 'Das Passwort muss mindestens 6 Zeichen lang sein.';
+      setAuthError(msg);
+      throw new Error(msg);
+    }
+
+    // Ensure ADMIN_PASSCODE is not already configured and one-time claim has not been completed
+    const envConfigured = adminClaimStatus.envAdminConfigured || (await checkEnvAdminStatus().catch(() => false));
+    if (envConfigured) {
+      const msg = 'Ein Admin-Passcode ist bereits serverseitig konfiguriert. Bitte melde dich direkt mit deiner Admin-E-Mail und dem Passcode an.';
+      setAuthError(msg);
+      throw new Error(msg);
+    }
+
+    let alreadyClaimed = false;
+    try {
+      const existingClaim = await getDoc(doc(db, 'admin_settings', 'admin_claim'));
+      if (existingClaim.exists() && existingClaim.data()?.claimed === true) {
+        alreadyClaimed = true;
+      }
+    } catch {
+      try {
+        const localClaim = localStorage.getItem(ADMIN_CLAIM_LOCAL_KEY);
+        if (localClaim && JSON.parse(localClaim)?.claimed === true) {
+          alreadyClaimed = true;
+        }
+      } catch {}
+    }
+
+    if (alreadyClaimed) {
+      const msg = 'Ein Admin-Konto ohne Google wurde bereits eingerichtet. Bitte melde dich normal mit E-Mail & Passwort an.';
+      setAuthError(msg);
+      throw new Error(msg);
+    }
+
+    const passwordHash = await hashPasswordSecure(cleanPass);
+    const now = new Date().toISOString();
+    const docId = await getEmailDocId(cleanEmail);
+
+    let uid = `admin_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
+    let createdAt = now;
+
+    try {
+      const existingUserSnap = await getDoc(doc(db, 'app_users', docId));
+      if (existingUserSnap.exists()) {
+        const data = existingUserSnap.data();
+        if (data?.uid) uid = data.uid;
+        if (data?.createdAt) createdAt = data.createdAt;
+      }
+    } catch {}
+
+    // Best-effort Firebase Auth account creation if Email/Password is enabled
+    try {
+      const res = await createUserWithEmailAndPassword(auth, cleanEmail, cleanPass);
+      if (finalDisplayName && res.user) {
+        await updateProfile(res.user, { displayName: finalDisplayName });
+      }
+      uid = res.user.uid;
+    } catch {}
+
+    // Persist one-time admin claim + admin user record in Firestore
+    await setDoc(doc(db, 'admin_settings', 'admin_claim'), {
+      claimed: true,
+      adminEmail: cleanEmail,
+      displayName: finalDisplayName,
+      uid,
+      passwordHash,
+      createdAt,
+      updatedAt: now,
+    });
+
+    await setDoc(
+      doc(db, 'app_users', docId),
+      {
+        uid,
+        email: cleanEmail,
+        displayName: finalDisplayName,
+        passwordHash,
+        role: 'admin',
+        createdAt,
+        updatedAt: now,
+      },
+      { merge: true }
+    );
+
+    const accounts = getStoredAccounts();
+    accounts[cleanEmail] = {
+      uid,
+      email: cleanEmail,
+      displayName: finalDisplayName,
+      passwordHash,
+      createdAt,
+      role: 'admin',
+    };
+    saveStoredAccounts(accounts);
+
+    try {
+      localStorage.setItem(
+        ADMIN_CLAIM_LOCAL_KEY,
+        JSON.stringify({ claimed: true, adminEmail: cleanEmail })
+      );
+    } catch {}
+
+    setAdminClaimStatus((prev) => ({
+      ...prev,
+      loaded: true,
+      claimed: true,
+      adminEmail: cleanEmail,
+    }));
+
+    const authUser: AuthUser = {
+      uid,
+      email: cleanEmail,
+      displayName: finalDisplayName,
+      isAnonymous: false,
+      role: 'admin',
+      isAdmin: true,
     };
 
     setUser(authUser);
@@ -452,14 +698,56 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(msg);
     }
 
+    // 0. Optional server-side ADMIN_PASSCODE override for admin accounts
+    if (
+      adminClaimStatus.envAdminConfigured &&
+      checkIsAdmin(cleanEmail, undefined, adminClaimStatus.adminEmail)
+    ) {
+      const envOk = await verifyEnvAdminPasscode(cleanPass);
+      if (envOk) {
+        const docId = await getEmailDocId(cleanEmail);
+        let uid = `admin_${docId}`;
+        let displayName = 'Super Admin';
+        try {
+          const snap = await getDoc(doc(db, 'app_users', docId));
+          if (snap.exists()) {
+            uid = snap.data()?.uid || uid;
+            displayName = snap.data()?.displayName || displayName;
+          }
+        } catch {}
+
+        const authUser: AuthUser = {
+          uid,
+          email: cleanEmail,
+          displayName,
+          isAnonymous: false,
+          role: 'admin',
+          isAdmin: true,
+        };
+        setUser(authUser);
+        try {
+          localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(authUser));
+        } catch {}
+        return;
+      }
+    }
+
     let firebaseSuccess = false;
     try {
       const res = await signInWithEmailAndPassword(auth, cleanEmail, cleanPass);
+      let role: string | undefined;
+      try {
+        const docId = await getEmailDocId(cleanEmail);
+        const snap = await getDoc(doc(db, 'app_users', docId));
+        if (snap.exists()) role = snap.data()?.role;
+      } catch {}
       const authUser: AuthUser = {
         uid: res.user.uid,
         email: res.user.email,
         displayName: res.user.displayName,
         isAnonymous: false,
+        role,
+        isAdmin: checkIsAdmin(res.user.email, role, adminClaimStatus.adminEmail),
       };
       setUser(authUser);
       localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(authUser));
@@ -472,46 +760,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const accounts = getStoredAccounts();
       let account = accounts[cleanEmail];
 
-      // If not in localStorage, query Firestore app_users
-      if (!account) {
-        try {
-          const docId = await getEmailDocId(cleanEmail);
-          const snap = await getDoc(doc(db, 'app_users', docId));
-          if (snap.exists()) {
-            const data = snap.data();
+      // Always prefer Firestore app_users if available so password resets & admin role sync across devices
+      try {
+        const docId = await getEmailDocId(cleanEmail);
+        const snap = await getDoc(doc(db, 'app_users', docId));
+        if (snap.exists()) {
+          const data = snap.data();
+          if (data?.passwordHash) {
             account = {
               uid: data.uid,
               email: data.email,
               displayName: data.displayName || cleanEmail.split('@')[0],
               passwordHash: data.passwordHash,
               createdAt: data.createdAt || new Date().toISOString(),
+              role: data.role,
             };
             accounts[cleanEmail] = account;
             saveStoredAccounts(accounts);
           }
-        } catch (dbErr) {
-          console.warn('Could not query Firestore app_users:', dbErr);
         }
+      } catch (dbErr) {
+        console.warn('Could not query Firestore app_users:', dbErr);
       }
 
+      // Also check one-time admin_claim record if matching adminEmail
       if (!account) {
-        const msg = 'Kein Konto mit dieser E-Mail-Adresse gefunden. Bitte erstelle zuerst ein Konto mit dem Registrierungs-Passwort.';
+        try {
+          const claimSnap = await getDoc(doc(db, 'admin_settings', 'admin_claim'));
+          if (claimSnap.exists()) {
+            const cData = claimSnap.data();
+            if (cData?.claimed && cData?.adminEmail?.toLowerCase() === cleanEmail && cData?.passwordHash) {
+              account = {
+                uid: cData.uid || 'admin_claimed',
+                email: cleanEmail,
+                displayName: cData.displayName || 'Super Admin',
+                passwordHash: cData.passwordHash,
+                createdAt: cData.createdAt || new Date().toISOString(),
+                role: 'admin',
+              };
+            }
+          }
+        } catch {}
+      }
+
+      if (!account || !account.passwordHash) {
+        const msg = 'Kein Passwort-Konto mit dieser E-Mail-Adresse gefunden. Du kannst unten ein Konto registrieren oder das Admin-Konto ohne Google einrichten.';
         setAuthError(msg);
         throw new Error(msg);
       }
 
-      const passwordHash = await hashPassword(cleanPass);
-      if (account.passwordHash !== passwordHash) {
+      const passwordValid = await verifyPasswordSecure(cleanPass, account.passwordHash);
+      if (!passwordValid) {
         const msg = 'Falsches Passwort. Bitte überprüfe deine Eingabe oder nutze „Passwort vergessen?“.';
         setAuthError(msg);
         throw new Error(msg);
       }
 
+      const isAdminAccount = checkIsAdmin(account.email, account.role, adminClaimStatus.adminEmail);
       const authUser: AuthUser = {
         uid: account.uid,
         email: account.email,
         displayName: account.displayName,
         isAnonymous: false,
+        role: isAdminAccount ? 'admin' : account.role || 'learner',
+        isAdmin: isAdminAccount,
       };
 
       setUser(authUser);
@@ -575,13 +887,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         sessionStorage.removeItem(GOOGLE_REDIRECT_FAILED_KEY);
       } catch {}
 
+      let role: string | undefined;
+      if (res.user.email) {
+        try {
+          const docId = await getEmailDocId(res.user.email);
+          const snap = await getDoc(doc(db, 'app_users', docId));
+          if (snap.exists()) role = snap.data()?.role;
+        } catch {}
+      }
+
       const authUser: AuthUser = {
         uid: res.user.uid,
         email: res.user.email,
         displayName: res.user.displayName,
         isAnonymous: false,
         photoURL: res.user.photoURL,
-        isAdmin: checkIsAdmin(res.user.email),
+        role,
+        isAdmin: checkIsAdmin(res.user.email, role, adminClaimStatus.adminEmail),
       };
       setUser(authUser);
       try {
@@ -675,7 +997,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(msg);
     }
 
-    const newPasswordHash = await hashPassword(cleanPass);
+    const newPasswordHash = await hashPasswordSecure(cleanPass);
     const accounts = getStoredAccounts();
     let account = accounts[cleanEmail];
 
@@ -692,6 +1014,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             displayName: data.displayName || cleanEmail.split('@')[0],
             passwordHash: data.passwordHash,
             createdAt: data.createdAt || new Date().toISOString(),
+            role: data.role,
           };
         }
       } catch {}
@@ -699,6 +1022,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const uid = account?.uid || `usr_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
     const displayName = account?.displayName || cleanEmail.split('@')[0];
+    const isAdminAccount = checkIsAdmin(cleanEmail, account?.role, adminClaimStatus.adminEmail);
+    const role = isAdminAccount ? 'admin' : account?.role || 'learner';
 
     const updatedAccount: StoredAccount = {
       uid,
@@ -706,6 +1031,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       displayName,
       passwordHash: newPasswordHash,
       createdAt: account?.createdAt || new Date().toISOString(),
+      role,
     };
 
     accounts[cleanEmail] = updatedAccount;
@@ -714,14 +1040,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Persist to Firestore app_users
     try {
       const docId = await getEmailDocId(cleanEmail);
-      await setDoc(doc(db, 'app_users', docId), {
-        uid,
-        email: cleanEmail,
-        displayName,
-        passwordHash: newPasswordHash,
-        createdAt: updatedAccount.createdAt,
-        updatedAt: new Date().toISOString(),
-      });
+      await setDoc(
+        doc(db, 'app_users', docId),
+        {
+          uid,
+          email: cleanEmail,
+          displayName,
+          passwordHash: newPasswordHash,
+          role,
+          createdAt: updatedAccount.createdAt,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
     } catch (dbErr) {
       console.warn('Could not persist updated password to Firestore:', dbErr);
     }
@@ -732,6 +1063,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       email: cleanEmail,
       displayName,
       isAnonymous: false,
+      role,
+      isAdmin: isAdminAccount,
     };
     setUser(authUser);
     try {
@@ -809,11 +1142,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         loading,
         isGuest: !user,
-        isAdmin: checkIsAdmin(user?.email),
+        isAdmin: checkIsAdmin(user?.email, user?.role, adminClaimStatus.adminEmail),
+        adminClaimStatus,
         loginWithGoogle,
         loginWithGoogleRedirect,
         loginWithEmail,
         registerWithEmail,
+        claimAdminAccount,
         resetPasswordDirect,
         requestPasswordResetEmail,
         resetPasswordWithEmail,

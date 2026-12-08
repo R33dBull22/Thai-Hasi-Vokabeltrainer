@@ -2,6 +2,7 @@ import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, updateDoc } from '
 import { db } from '../firebase/config';
 import { Vocabulary, UserProgress } from '../types/vocab';
 import { generateRomanizationFromThai } from '../utils/thaiTones';
+import { getEmailDocId, hashPasswordSecure } from '../utils/passwordCrypto';
 
 export interface AdminInviteCode {
   id: string;
@@ -224,11 +225,7 @@ export async function adminResetUserPassword(email: string, newPass: string): Pr
   const cleanPass = newPass.trim();
   if (cleanPass.length < 6) throw new Error('Das Passwort muss mindestens 6 Zeichen lang sein.');
 
-  // Hash new password
-  const encoder = new TextEncoder();
-  const data = encoder.encode(`thai_hasis_salt_2026:${cleanPass}`);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashHex = Array.from(new Uint8Array(hashBuffer)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const hashHex = await hashPasswordSecure(cleanPass);
 
   // 1. Update in local storage
   try {
@@ -242,21 +239,142 @@ export async function adminResetUserPassword(email: string, newPass: string): Pr
     }
   } catch {}
 
-  // 2. Update in Firestore
+  // 2. Update in Firestore app_users (create if missing)
   try {
-    const snap = await getDocs(collection(db, 'app_users'));
-    for (const d of snap.docs) {
-      if (d.data()?.email?.toLowerCase() === cleanEmail) {
-        await updateDoc(doc(db, 'app_users', d.id), {
+    const docId = await getEmailDocId(cleanEmail);
+    const snap = await getDoc(doc(db, 'app_users', docId));
+    if (snap.exists()) {
+      await updateDoc(doc(db, 'app_users', docId), {
+        passwordHash: hashHex,
+        updatedAt: new Date().toISOString(),
+      });
+    } else {
+      const allSnap = await getDocs(collection(db, 'app_users'));
+      let matched = false;
+      for (const d of allSnap.docs) {
+        if (d.data()?.email?.toLowerCase() === cleanEmail) {
+          await updateDoc(doc(db, 'app_users', d.id), {
+            passwordHash: hashHex,
+            updatedAt: new Date().toISOString(),
+          });
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        const now = new Date().toISOString();
+        await setDoc(doc(db, 'app_users', docId), {
+          uid: `usr_${docId}`,
+          email: cleanEmail,
+          displayName: cleanEmail.split('@')[0],
           passwordHash: hashHex,
-          updatedAt: new Date().toISOString(),
+          role: cleanEmail === 'r33dbull33@gmail.com' ? 'admin' : 'learner',
+          createdAt: now,
+          updatedAt: now,
         });
-        break;
       }
     }
   } catch (err) {
     console.warn('Firestore password reset warning:', err);
   }
+}
+
+export async function adminCreateAccount(
+  email: string,
+  password: string,
+  displayName: string,
+  role: 'admin' | 'learner' = 'admin'
+): Promise<AdminLearner> {
+  const cleanEmail = email.trim().toLowerCase();
+  const cleanPass = password.trim();
+  const finalName = displayName.trim() || (role === 'admin' ? 'Admin' : cleanEmail.split('@')[0]);
+
+  if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
+    throw new Error('Bitte eine gültige E-Mail-Adresse eingeben.');
+  }
+  if (cleanPass.length < 6) {
+    throw new Error('Das Passwort muss mindestens 6 Zeichen lang sein.');
+  }
+
+  const passwordHash = await hashPasswordSecure(cleanPass);
+  const docId = await getEmailDocId(cleanEmail);
+  const now = new Date().toISOString();
+  let uid = `${role === 'admin' ? 'admin' : 'usr'}_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
+  let createdAt = now;
+
+  try {
+    const existing = await getDoc(doc(db, 'app_users', docId));
+    if (existing.exists()) {
+      const data = existing.data();
+      if (data?.uid) uid = data.uid;
+      if (data?.createdAt) createdAt = data.createdAt;
+    }
+  } catch {}
+
+  await setDoc(
+    doc(db, 'app_users', docId),
+    {
+      uid,
+      email: cleanEmail,
+      displayName: finalName,
+      passwordHash,
+      role,
+      createdAt,
+      updatedAt: now,
+    },
+    { merge: true }
+  );
+
+  try {
+    const raw = localStorage.getItem(LOCAL_ACCOUNTS_KEY);
+    const accounts = raw ? JSON.parse(raw) : {};
+    accounts[cleanEmail] = {
+      uid,
+      email: cleanEmail,
+      displayName: finalName,
+      passwordHash,
+      createdAt,
+      role,
+    };
+    localStorage.setItem(LOCAL_ACCOUNTS_KEY, JSON.stringify(accounts));
+  } catch {}
+
+  return {
+    uid,
+    email: cleanEmail,
+    displayName: finalName,
+    createdAt,
+    learnedCount: 0,
+    role,
+  };
+}
+
+export async function adminSetUserRole(email: string, role: 'admin' | 'learner'): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (cleanEmail === 'r33dbull33@gmail.com' && role !== 'admin') {
+    throw new Error('Der Haupt-Admin kann nicht herabgestuft werden.');
+  }
+
+  const docId = await getEmailDocId(cleanEmail);
+  try {
+    await updateDoc(doc(db, 'app_users', docId), {
+      role,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.warn('Firestore role update warning:', err);
+  }
+
+  try {
+    const raw = localStorage.getItem(LOCAL_ACCOUNTS_KEY);
+    if (raw) {
+      const accounts = JSON.parse(raw);
+      if (accounts[cleanEmail]) {
+        accounts[cleanEmail].role = role;
+        localStorage.setItem(LOCAL_ACCOUNTS_KEY, JSON.stringify(accounts));
+      }
+    }
+  } catch {}
 }
 
 // --- 3. GLOBAL ANNOUNCEMENTS ---

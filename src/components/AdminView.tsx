@@ -36,6 +36,8 @@ import {
   deleteAdminCode,
   fetchAdminLearners,
   adminResetUserPassword,
+  adminCreateAccount,
+  adminSetUserRole,
   fetchAnnouncement,
   saveAnnouncement,
   createDatabaseSnapshot,
@@ -77,6 +79,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [resetPassLearner, setResetPassLearner] = useState<AdminLearner | null>(null);
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [isResettingPass, setIsResettingPass] = useState(false);
+  const [showCreateAccountModal, setShowCreateAccountModal] = useState(false);
+  const [newAccountEmail, setNewAccountEmail] = useState('');
+  const [newAccountName, setNewAccountName] = useState('');
+  const [newAccountPass, setNewAccountPass] = useState('');
+  const [newAccountRole, setNewAccountRole] = useState<'admin' | 'learner'>('admin');
+  const [isCreatingAccount, setIsCreatingAccount] = useState(false);
 
   // Announcement state
   const [announcement, setAnnouncement] = useState<AdminAnnouncement>({
@@ -220,6 +228,54 @@ export const AdminView: React.FC<AdminViewProps> = ({
       showToast(`Fehler beim Zurücksetzen: ${err.message}`);
     } finally {
       setIsResettingPass(false);
+    }
+  };
+
+  const handleCreateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsCreatingAccount(true);
+    try {
+      const created = await adminCreateAccount(
+        newAccountEmail,
+        newAccountPass,
+        newAccountName,
+        newAccountRole
+      );
+      setLearners((prev) => {
+        const filtered = prev.filter((l) => l.email.toLowerCase() !== created.email.toLowerCase());
+        return [created, ...filtered];
+      });
+      setShowCreateAccountModal(false);
+      setNewAccountEmail('');
+      setNewAccountName('');
+      setNewAccountPass('');
+      setNewAccountRole('admin');
+      showToast(
+        `✓ ${created.role === 'admin' ? 'Admin' : 'Lerner'}-Account (${created.email}) ohne Google angelegt!`
+      );
+    } catch (err: any) {
+      showToast(`Fehler: ${err.message || 'Account konnte nicht erstellt werden'}`);
+    } finally {
+      setIsCreatingAccount(false);
+    }
+  };
+
+  const handleToggleRole = async (learner: AdminLearner) => {
+    const nextRole: 'admin' | 'learner' = learner.role === 'admin' ? 'learner' : 'admin';
+    try {
+      await adminSetUserRole(learner.email, nextRole);
+      setLearners((prev) =>
+        prev.map((l) =>
+          l.email.toLowerCase() === learner.email.toLowerCase() ? { ...l, role: nextRole } : l
+        )
+      );
+      showToast(
+        nextRole === 'admin'
+          ? `✓ ${learner.email} hat jetzt Admin-Rechte`
+          : `Admin-Rechte für ${learner.email} entfernt`
+      );
+    } catch (err: any) {
+      showToast(`Fehler: ${err.message}`);
     }
   };
 
@@ -601,6 +657,30 @@ export const AdminView: React.FC<AdminViewProps> = ({
       {/* TAB 2: BENUTZER & LERNER */}
       {activeTab === 'learners' && (
         <div className="space-y-4 text-xs">
+          {/* Create non-Google Account Button */}
+          <div className="flex items-center justify-between gap-2 bg-[#242426] p-3.5 rounded-2xl border border-[#3A3A3D]">
+            <div>
+              <h4 className="font-bold text-white text-xs">Account ohne Google anlegen</h4>
+              <p className="text-[11px] text-[#8E8E93]">
+                Erstelle ein E-Mail & Passwort Konto mit Admin- oder Lerner-Rechten.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setNewAccountEmail('');
+                setNewAccountName('');
+                setNewAccountPass('');
+                setNewAccountRole('admin');
+                setShowCreateAccountModal(true);
+              }}
+              className="px-3 py-2 rounded-xl bg-amber-400 text-black font-bold text-xs hover:bg-amber-300 transition flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Neu anlegen</span>
+            </button>
+          </div>
+
           {/* Search Box */}
           <div className="relative">
             <Search className="w-4 h-4 text-[#8E8E93] absolute left-3.5 top-3" />
@@ -620,7 +700,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </h4>
 
             {filteredLearners.map((learner) => {
-              const isSuperAdmin = learner.role === 'admin' || learner.email.toLowerCase() === 'r33dbull33@gmail.com';
+              const isPrimaryAdmin = learner.email.toLowerCase() === 'r33dbull33@gmail.com';
+              const isSuperAdmin = learner.role === 'admin' || isPrimaryAdmin;
 
               return (
                 <div
@@ -650,20 +731,140 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setResetPassLearner(learner);
-                      setNewPasswordInput('');
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl bg-[#1C1C1E] border border-[#3A3A3D] hover:border-amber-400 text-xs text-[#D1D1D6] hover:text-white transition cursor-pointer shrink-0"
-                  >
-                    Passwort
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {!isPrimaryAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleRole(learner)}
+                        className="px-2.5 py-1.5 rounded-xl bg-[#1C1C1E] border border-[#3A3A3D] hover:border-amber-400 text-[11px] text-[#D1D1D6] hover:text-white transition cursor-pointer"
+                      >
+                        {isSuperAdmin ? 'Lerner' : 'Zum Admin'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetPassLearner(learner);
+                        setNewPasswordInput('');
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-[#1C1C1E] border border-[#3A3A3D] hover:border-amber-400 text-xs text-[#D1D1D6] hover:text-white transition cursor-pointer"
+                    >
+                      Passwort
+                    </button>
+                  </div>
                 </div>
               );
             })}
           </div>
+
+          {/* Create Account Modal */}
+          {showCreateAccountModal && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in"
+              onClick={() => setShowCreateAccountModal(false)}
+            >
+              <div
+                className="bg-[#1C1C1E] border border-[#3A3A3D] rounded-3xl p-5 w-full max-w-sm text-white shadow-2xl space-y-4"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between border-b border-[#2C2C2E] pb-3">
+                  <h3 className="font-bold text-sm flex items-center gap-1.5">
+                    <Crown className="w-4 h-4 text-amber-400" />
+                    <span>Konto ohne Google anlegen</span>
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateAccountModal(false)}
+                    className="w-7 h-7 rounded-full bg-[#2C2C2E] flex items-center justify-center text-[#8E8E93] hover:text-white"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <form onSubmit={handleCreateAccount} className="space-y-3">
+                  <div>
+                    <label className="text-[11px] text-[#8E8E93] block mb-1">E-Mail-Adresse</label>
+                    <input
+                      type="email"
+                      value={newAccountEmail}
+                      onChange={(e) => setNewAccountEmail(e.target.value)}
+                      placeholder="admin@thai-hasi.de"
+                      className="w-full px-3.5 py-2.5 bg-[#242426] border border-[#3A3A3D] rounded-xl text-xs text-white focus:outline-none focus:border-amber-400"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] text-[#8E8E93] block mb-1">Anzeigename</label>
+                    <input
+                      type="text"
+                      value={newAccountName}
+                      onChange={(e) => setNewAccountName(e.target.value)}
+                      placeholder="Admin"
+                      className="w-full px-3.5 py-2.5 bg-[#242426] border border-[#3A3A3D] rounded-xl text-xs text-white focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] text-[#8E8E93] block mb-1">Passwort (mind. 6 Zeichen)</label>
+                    <input
+                      type="password"
+                      value={newAccountPass}
+                      onChange={(e) => setNewAccountPass(e.target.value)}
+                      placeholder="Sicheres Passwort"
+                      className="w-full px-3.5 py-2.5 bg-[#242426] border border-[#3A3A3D] rounded-xl text-xs text-white focus:outline-none focus:border-amber-400"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] text-[#8E8E93] block mb-1">Rolle</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setNewAccountRole('admin')}
+                        className={`py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                          newAccountRole === 'admin'
+                            ? 'bg-amber-400/20 text-amber-300 border-amber-400/50'
+                            : 'bg-[#242426] text-[#8E8E93] border-[#3A3A3D]'
+                        }`}
+                      >
+                        Admin
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNewAccountRole('learner')}
+                        className={`py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                          newAccountRole === 'learner'
+                            ? 'bg-[#FF7A00]/20 text-[#FF7A00] border-[#FF7A00]/50'
+                            : 'bg-[#242426] text-[#8E8E93] border-[#3A3A3D]'
+                        }`}
+                      >
+                        Lerner
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateAccountModal(false)}
+                      className="flex-1 py-2.5 rounded-xl bg-[#242426] text-xs text-[#8E8E93] hover:text-white transition"
+                    >
+                      Abbrechen
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isCreatingAccount}
+                      className="flex-1 py-2.5 rounded-xl bg-amber-400 text-black font-semibold text-xs hover:bg-amber-300 transition cursor-pointer"
+                    >
+                      {isCreatingAccount ? 'Speichern...' : 'Account anlegen'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
 
           {/* Password Reset Modal */}
           {resetPassLearner && (

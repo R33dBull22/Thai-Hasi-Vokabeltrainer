@@ -44,6 +44,7 @@
         "email": { "type": "string", "maxLength": 256 },
         "displayName": { "type": "string", "maxLength": 128 },
         "passwordHash": { "type": "string", "maxLength": 256 },
+        "role": { "type": "string", "maxLength": 32 },
         "createdAt": { "type": "string", "maxLength": 50 },
         "updatedAt": { "type": "string", "maxLength": 50 }
       },
@@ -64,7 +65,7 @@
       "description": "Registered app accounts"
     },
     "/admin_settings/{settingId}": {
-      "description": "Admin configuration, global announcements, and user preferences"
+      "description": "Admin configuration, one-time admin_claim record, global announcements, and user preferences"
     },
     "/admin_codes/{codeId}": {
       "description": "Admin generated registration and invitation codes"

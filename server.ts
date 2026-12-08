@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { createServer as createHttpServer } from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { handleAdminAuthPayload } from './api/admin-auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -106,6 +107,16 @@ async function startServer() {
       res.status(200).send(audioBuffer);
     } catch {
       res.status(502).json({ error: 'Audio synthesis unavailable' });
+    }
+  });
+
+  app.post('/api/admin-auth', express.json({ limit: '16kb' }), async (req: Request, res: Response) => {
+    try {
+      const result = await handleAdminAuthPayload(req.body);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(result.status).json(result.json);
+    } catch {
+      res.status(500).json({ error: 'Authentication service unavailable' });
     }
   });
 

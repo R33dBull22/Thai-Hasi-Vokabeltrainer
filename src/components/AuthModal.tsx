@@ -191,7 +191,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, isClosabl
       return;
     }
 
-    if (cleanPassword.length < 6) {
+    if (mode === 'register' && cleanPassword.length < 6) {
       setLocalError('Das Passwort muss mindestens 6 Zeichen lang sein.');
       return;
     }
