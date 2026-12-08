@@ -99,16 +99,23 @@ function normalizeRomanization(str: string): { spaced: string; collapsed: string
   };
 }
 
-const THAI_POLITE_PARTICLES_REGEX = /(?:นะครับผม|นะครับ|นะคับ|นะคะ|นะค่ะ|ครับผม|คับผม|ครับ|คับ|ค่ะ|คะ|ค่า|ขา)$/;
+const THAI_POLITE_PARTICLES_REGEX = /\s*(?:นะครับผม|นะครับ|นะคับ|นะคะ|นะค่ะ|ครับผม|คับผม|ครับ|คับ|ค่ะ|คะ|ค่า|ขา)$/;
+const THAI_INLINE_POLITE_REGEX = /\s*(?:นะครับผม|นะครับ|นะคับ|นะคะ|นะค่ะ|ครับผม|คับผม|ครับ|คับ|ค่ะ|คะ)(?=\s|$)/g;
 const ROMAN_POLITE_PARTICLES_REGEX = /(?:nakhrab|nakhrap|nakrab|nakrap|nakhrub|nakhrup|nakrub|nakrup|khrabphom|khrapphom|krabphom|krapphom|khrabpom|krabpom|nakhaa|nakaa|nakha|naka|khrab|khrap|krab|krap|khrub|khrup|krub|krup|khub|kub|khaa|kaa|khah|kah|kha|ka|ha|hah)$/;
 
 function isThaiPoliteOnly(str: string): boolean {
-  return /^(?:นะครับผม|นะครับ|นะคับ|นะคะ|นะค่ะ|ครับผม|คับผม|ครับ|คับ|ค่ะ|คะ|ค่า|ขา)$/.test(str);
+  return /^(?:นะครับผม|นะครับ|นะคับ|นะคะ|นะค่ะ|ครับผม|คับผม|ครับ|คับ|ค่ะ|คะ|ค่า|ขา)$/.test(str.trim());
 }
 
 function stripThaiPolite(str: string): string {
-  if (isThaiPoliteOnly(str)) return '';
-  return str.replace(THAI_POLITE_PARTICLES_REGEX, '');
+  const trimmed = str.trim();
+  if (isThaiPoliteOnly(trimmed)) return '';
+  return trimmed.replace(THAI_POLITE_PARTICLES_REGEX, '').trim();
+}
+
+function stripAllThaiPolite(str: string): string {
+  const strippedEnd = stripThaiPolite(str);
+  return strippedEnd.replace(THAI_INLINE_POLITE_REGEX, '').replace(/\s+/g, ' ').trim();
 }
 
 function isRomanPoliteOnly(str: string): boolean {
@@ -141,11 +148,19 @@ function simplifyRoman(col: string): string {
 const THAI_FIRST_PERSON_PRONOUNS_REGEX = /^(?:ผม|ฉัน|ดิฉัน|หนู)$/;
 const ROMAN_FIRST_PERSON_PRONOUNS = new Set([
   'phom',
+  'phomm',
   'pom',
+  'pomm',
   'chan',
+  'chann',
   'chun',
+  'tshan',
+  'tschan',
   'dichan',
+  'dichann',
   'dichun',
+  'ditshan',
+  'ditschan',
   'nu',
   'nuu',
 ]);
@@ -172,7 +187,7 @@ function normalizeThaiPronouns(str: string): string {
  */
 function normalizeRomanPronouns(col: string): string {
   if (!col) return '';
-  return col.replace(/(?:di[- ]?chan|di[- ]?chun|dichan|dichun|phom|pom|chan|chun)/gi, '@@PRON_1ST@@');
+  return col.replace(/(?:di[- ]?ts?chan|di[- ]?chun|dichann?|dichun|dits?chan|phomm?|pomm?|ts?chan|chann?|chun)/gi, '@@PRON_1ST@@');
 }
 
 /**
@@ -226,15 +241,36 @@ function isThaiEquivalentMatch(userStr: string, targetStr: string): boolean {
   if (uCore && uCore === targetStr) return true;
   if (tCore && userStr === tCore) return true;
 
-  // 5. Full sentence / phrase match with both pronoun canonicalization and polite stripping
-  // e.g. "ผมชื่อ..." vs "ฉันชื่อ...", "ของผม" vs "ของฉัน"
+  // 5. Full sentence / phrase match with both pronoun canonicalization and polite stripping (including space-insensitive & mid-phrase polite particles)
+  // e.g. "ผมชื่อ..." vs "ฉันชื่อ...", "ของผม" vs "ของฉัน", "ขอโทษครับ ผมมาสาย" vs "ขอโทษค่ะ ฉันมาสาย"
+  const uFullClean = stripAllThaiPolite(userStr);
+  const tFullClean = stripAllThaiPolite(targetStr);
+
   const uNorm = normalizeThaiPronouns(uCore || userStr);
   const tNorm = normalizeThaiPronouns(tCore || targetStr);
-  if (uNorm && tNorm && uNorm === tNorm) return true;
+  if (uNorm && tNorm && (uNorm === tNorm || uNorm.replace(/\s+/g, '') === tNorm.replace(/\s+/g, ''))) {
+    return true;
+  }
+
+  const uCleanNorm = normalizeThaiPronouns(uFullClean || userStr);
+  const tCleanNorm = normalizeThaiPronouns(tFullClean || targetStr);
+  if (
+    uCleanNorm &&
+    tCleanNorm &&
+    (uCleanNorm === tCleanNorm || uCleanNorm.replace(/\s+/g, '') === tCleanNorm.replace(/\s+/g, ''))
+  ) {
+    return true;
+  }
 
   const uRawNorm = normalizeThaiPronouns(userStr);
   const tRawNorm = normalizeThaiPronouns(targetStr);
-  if (uRawNorm && tRawNorm && uRawNorm === tRawNorm) return true;
+  if (
+    uRawNorm &&
+    tRawNorm &&
+    (uRawNorm === tRawNorm || uRawNorm.replace(/\s+/g, '') === tRawNorm.replace(/\s+/g, ''))
+  ) {
+    return true;
+  }
 
   // 6. Vowel or tone diacritic representation with/without dummy consonant อ or "สระ" prefix
   // e.g. "อิ" vs "ิ" vs "สระอิ", "เอ" vs "เ" vs "สระเอ", "อัว" vs "ัว", "อั" vs "ั", "อ่" vs "่"
@@ -311,16 +347,43 @@ export function evaluateInput(
     const targetThai = canonicalizeThaiString(v.thai);
 
     // 0. Polite particle & 1st-person pronoun interchangeability (ผม ↔ ฉัน ↔ ดิฉัน and ครับ ↔ ค่ะ)
+    const effectiveRomForPronoun = getEffectiveRomanization(v.thai, v.romanization);
+    const withoutParenRaw = v.thai.replace(/[\(\[\{（【][^\)\]\}）】]*[\)\]\}）】]/g, ' ').trim();
+    const allThaiPronounTargets = [
+      targetThai,
+      canonicalizeThaiString(withoutParenRaw),
+      ...v.thai.split(/[\/,;+&|\n]/).map((s) => canonicalizeThaiString(s)),
+      ...withoutParenRaw.split(/[\/,;+&|\n]/).map((s) => canonicalizeThaiString(s)),
+    ].filter(Boolean);
+
+    const allRomPronounTargets = effectiveRomForPronoun
+      ? [
+          normalizeRomanization(effectiveRomForPronoun).collapsed,
+          normalizeRomanization(
+            effectiveRomForPronoun.replace(/[\(\[\{（【][^\)\]\}）】]*[\)\]\}）】]/g, ' ')
+          ).collapsed,
+          ...effectiveRomForPronoun
+            .split(/[\/,;+&|\n]/)
+            .map((s) => normalizeRomanization(s).collapsed),
+        ].filter(Boolean)
+      : [];
+
+    const userThaiCore = stripThaiPolite(userThai) || userThai;
+    const userRomCore = stripRomanPolite(userRom.collapsed) || userRom.collapsed;
+
     if (
-      (isThaiPoliteOnly(userThai) || isRomanPoliteOnly(userRom.collapsed)) &&
-      (isThaiPoliteOnly(targetThai) || (v.romanization && isRomanPoliteOnly(normalizeRomanization(v.romanization).collapsed)))
+      (isThaiPoliteOnly(userThai) || (allowRomanization && isRomanPoliteOnly(userRom.collapsed))) &&
+      (allThaiPronounTargets.some((t) => isThaiPoliteOnly(t)) ||
+        allRomPronounTargets.some((r) => isRomanPoliteOnly(r)))
     ) {
       return true;
     }
 
     if (
-      (isThaiFirstPersonPronounOnly(userThai) || isRomanFirstPersonPronounOnly(userRom.collapsed)) &&
-      (isThaiFirstPersonPronounOnly(targetThai) || (v.romanization && isRomanFirstPersonPronounOnly(normalizeRomanization(v.romanization).collapsed)))
+      (isThaiFirstPersonPronounOnly(userThaiCore) ||
+        (allowRomanization && isRomanFirstPersonPronounOnly(userRomCore))) &&
+      (allThaiPronounTargets.some((t) => isThaiFirstPersonPronounOnly(stripThaiPolite(t) || t)) ||
+        allRomPronounTargets.some((r) => isRomanFirstPersonPronounOnly(stripRomanPolite(r) || r)))
     ) {
       return true;
     }
@@ -469,12 +532,18 @@ export function evaluateInput(
     }
 
     // For 1st-person pronoun vocabulary (e.g. ผม / ฉัน / ดิฉัน), also accept general and gendered German forms
+    const cleanTargetThaiForPronoun = canonicalizeThaiString(
+      v.thai.replace(/[\(\[\{（【][^\)\]\}）】]*[\)\]\}）】]/g, ' ')
+    );
     if (
-      isThaiFirstPersonPronounOnly(canonicalizeThaiString(v.thai)) ||
-      (v.romanization && isRomanFirstPersonPronounOnly(normalizeRomanization(v.romanization).collapsed)) ||
+      isThaiFirstPersonPronounOnly(stripThaiPolite(canonicalizeThaiString(v.thai)) || canonicalizeThaiString(v.thai)) ||
+      isThaiFirstPersonPronounOnly(stripThaiPolite(cleanTargetThaiForPronoun) || cleanTargetThaiForPronoun) ||
+      (v.romanization && isRomanFirstPersonPronounOnly(stripRomanPolite(normalizeRomanization(v.romanization).collapsed) || normalizeRomanization(v.romanization).collapsed)) ||
       /\bich\b/i.test(v.german)
     ) {
       candidateVariants.add('ich');
+      candidateVariants.add('ich m');
+      candidateVariants.add('ich w');
       candidateVariants.add('ich mannlich');
       candidateVariants.add('ich weiblich');
       candidateVariants.add('ich mann');
@@ -529,6 +598,24 @@ function segmentGraphemes(text: string): string[] {
   return matches || Array.from(text);
 }
 
+function segmentDiffTokens(text: string, isThaiMode: boolean): string[] {
+  if (!text) return [];
+  if (!isThaiMode) return segmentGraphemes(text);
+
+  // Keep 1st-person pronouns (ดิฉัน, ฉัน, ผม, หนู) intact as single tokens so equivalent pronouns align green
+  const parts = text.split(/(ดิฉัน|ฉัน|ผม|หนู)/g);
+  const tokens: string[] = [];
+  for (const part of parts) {
+    if (!part) continue;
+    if (THAI_FIRST_PERSON_PRONOUNS_REGEX.test(part)) {
+      tokens.push(part);
+    } else {
+      tokens.push(...segmentGraphemes(part));
+    }
+  }
+  return tokens;
+}
+
 function normalizeLatinChar(ch: string): string {
   return ch
     .toLowerCase()
@@ -545,14 +632,19 @@ function computeGraphemeDiff(
   userSegments: DiffSegment[];
   matchCount: number;
 } {
-  const targetClusters = segmentGraphemes(targetText);
-  const userClusters = segmentGraphemes(userText);
+  const targetClusters = segmentDiffTokens(targetText, isThaiMode);
+  const userClusters = segmentDiffTokens(userText, isThaiMode);
 
   const isNeutral = (g: string) =>
     isThaiMode ? /^\s+$/.test(g) : /^[\s\-.,\/#!$%\^&\*;:{}=_`~()?"'«»]+$/.test(g);
 
-  const norm = (g: string) =>
-    isThaiMode ? canonicalizeThaiString(g) : normalizeLatinChar(g);
+  const norm = (g: string) => {
+    if (isThaiMode) {
+      const canon = canonicalizeThaiString(g);
+      return THAI_FIRST_PERSON_PRONOUNS_REGEX.test(canon) ? '@@PRON_1ST@@' : canon;
+    }
+    return normalizeLatinChar(g);
+  };
 
   const targetActiveIndices: number[] = [];
   targetClusters.forEach((g, idx) => {
@@ -974,6 +1066,20 @@ export const StudySession: React.FC<StudySessionProps> = ({
     }
   };
 
+  const handleEnableAndPlayAudio = (e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    if (!effectiveAudioEnabled) {
+      setLocalAudioEnabled(true);
+      setThaiAudioEnabled(true);
+      if (onToggleAudioEnabled) {
+        onToggleAudioEnabled(true);
+      }
+    }
+    if (vocab?.thai) {
+      speakThai(vocab.thai, undefined, 0.95, { force: true });
+    }
+  };
+
   const handleReveal = () => {
     setIsRevealed(true);
     if (isTyping) {
@@ -1349,22 +1455,25 @@ export const StudySession: React.FC<StudySessionProps> = ({
               <button
                 type="button"
                 onClick={handleToggleAudio}
-                className={`p-1.5 rounded-full transition-colors cursor-pointer flex items-center justify-center ${
+                className={`px-2 py-1.5 rounded-full transition-colors cursor-pointer flex items-center justify-center gap-1 ${
                   effectiveAudioEnabled
                     ? 'text-[#FF7A00] bg-[#FF7A00]/15 hover:bg-[#FF7A00]/25'
-                    : 'text-[#8E8E93] bg-[#2C2C2E]/70 hover:text-white hover:bg-[#3A3A3D]'
+                    : 'text-amber-300 bg-amber-500/15 border border-amber-500/30 hover:bg-amber-500/25'
                 }`}
                 title={
                   effectiveAudioEnabled
                     ? 'Aussprache ausschalten (derzeit aktiv)'
-                    : 'Aussprache einschalten (derzeit stumm)'
+                    : 'Aussprache ist stumm – antippen zum Einschalten'
                 }
                 aria-label={effectiveAudioEnabled ? 'Aussprache ausschalten' : 'Aussprache einschalten'}
               >
                 {effectiveAudioEnabled ? (
                   <Volume2 className="w-5 h-5 stroke-[2.2]" />
                 ) : (
-                  <VolumeX className="w-5 h-5 stroke-[2.2]" />
+                  <>
+                    <VolumeX className="w-4 h-4 stroke-[2.2]" />
+                    <span className="text-[10px] font-semibold">Stumm</span>
+                  </>
                 )}
               </button>
 
@@ -1564,7 +1673,34 @@ export const StudySession: React.FC<StudySessionProps> = ({
                           hideRomanization={hideRomanization}
                         />
                       </div>
-                      <div className="flex justify-center mt-2.5">
+                      <div className="flex items-center justify-center gap-2 mt-2.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={effectiveAudioEnabled ? handlePlayAudio : handleEnableAndPlayAudio}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer touch-manipulation ${
+                            effectiveAudioEnabled
+                              ? 'bg-[#323236]/80 hover:bg-[#3E3E42] text-[#D1D1D6] hover:text-white'
+                              : 'bg-amber-500/15 border border-amber-500/30 text-amber-300 hover:bg-amber-500/25'
+                          }`}
+                          title={
+                            effectiveAudioEnabled
+                              ? 'Aussprache anhören'
+                              : 'Ton aktivieren und anhören'
+                          }
+                          aria-label={effectiveAudioEnabled ? 'Aussprache anhören' : 'Ton aktivieren und anhören'}
+                        >
+                          {effectiveAudioEnabled ? (
+                            <>
+                              <Volume2 className="w-3.5 h-3.5 text-[#FF7A00]" />
+                              <span>Anhören</span>
+                            </>
+                          ) : (
+                            <>
+                              <VolumeX className="w-3.5 h-3.5" />
+                              <span>Ton an & hören</span>
+                            </>
+                          )}
+                        </button>
                         <button
                           type="button"
                           onClick={(e) => handleCopyThai('question', e)}
@@ -1721,16 +1857,16 @@ export const StudySession: React.FC<StudySessionProps> = ({
                         <div className="flex items-center justify-center gap-2.5 mt-2.5">
                           <button
                             type="button"
-                            onClick={effectiveAudioEnabled ? handlePlayAudio : handleToggleAudio}
+                            onClick={effectiveAudioEnabled ? handlePlayAudio : handleEnableAndPlayAudio}
                             className={`p-1.5 rounded-full transition-colors cursor-pointer ${
                               effectiveAudioEnabled
                                 ? 'bg-[#323236] text-[#D1D1D6] hover:text-white hover:bg-[#3E3E42]'
-                                : 'bg-[#2C2C2E]/70 text-[#71717A] hover:text-[#FF7A00]'
+                                : 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
                             }`}
                             title={
                               effectiveAudioEnabled
                                 ? 'Aussprache anhören'
-                                : 'Aussprache deaktiviert (antippen zum Aktivieren)'
+                                : 'Aussprache deaktiviert (antippen zum Aktivieren & Abspielen)'
                             }
                           >
                             {effectiveAudioEnabled ? (
@@ -1797,16 +1933,16 @@ export const StudySession: React.FC<StudySessionProps> = ({
                         <div className="flex items-center justify-center gap-3 mt-2">
                           <button
                             type="button"
-                            onClick={effectiveAudioEnabled ? handlePlayAudio : handleToggleAudio}
-                            className={`p-1.5 rounded-full transition-colors ${
+                            onClick={effectiveAudioEnabled ? handlePlayAudio : handleEnableAndPlayAudio}
+                            className={`p-1.5 rounded-full transition-colors cursor-pointer ${
                               effectiveAudioEnabled
                                 ? 'bg-[#323236] text-[#D1D1D6] hover:text-white hover:bg-[#3E3E42]'
-                                : 'bg-[#2C2C2E]/70 text-[#71717A] hover:text-[#FF7A00]'
+                                : 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
                             }`}
                             title={
                               effectiveAudioEnabled
                                 ? 'Aussprache anhören'
-                                : 'Aussprache deaktiviert (antippen zum Aktivieren)'
+                                : 'Aussprache deaktiviert (antippen zum Aktivieren & Abspielen)'
                             }
                           >
                             {effectiveAudioEnabled ? (
