@@ -13,7 +13,8 @@ import {
   Zap,
   AlertTriangle,
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, formatGoogleAuthError } from '../context/AuthContext';
+import firebaseConfig from '../../firebase-applet-config.json';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -26,6 +27,7 @@ type AuthMode = 'login' | 'register' | 'forgot_password';
 export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, isClosable = true }) => {
   const {
     loginWithGoogle,
+    loginWithGoogleRedirect,
     loginWithEmail,
     registerWithEmail,
     resetPasswordDirect,
@@ -47,6 +49,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, isClosabl
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [googleErrorCode, setGoogleErrorCode] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [copiedDomain, setCopiedDomain] = useState(false);
 
@@ -55,6 +58,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, isClosabl
   const handleClose = () => {
     if (!isClosable) return;
     setLocalError(null);
+    setGoogleErrorCode(null);
     setSuccessMessage(null);
     clearAuthError();
     onClose();
@@ -63,6 +67,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, isClosabl
   const switchMode = (newMode: AuthMode) => {
     setMode(newMode);
     setLocalError(null);
+    setGoogleErrorCode(null);
     setSuccessMessage(null);
     clearAuthError();
     if (newMode === 'forgot_password') {
@@ -73,36 +78,40 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, isClosabl
   const handleGoogle = async () => {
     setIsSubmitting(true);
     setLocalError(null);
+    setGoogleErrorCode(null);
     setSuccessMessage(null);
     clearAuthError();
     try {
-      await loginWithGoogle();
-      setSuccessMessage('Erfolgreich mit Google angemeldet!');
-      setTimeout(() => {
-        handleClose();
-      }, 600);
+      const flow = await loginWithGoogle();
+      if (flow === 'popup') {
+        setSuccessMessage('Erfolgreich mit Google angemeldet!');
+        setTimeout(() => {
+          handleClose();
+        }, 600);
+      } else {
+        setSuccessMessage('Weiterleitung zu Google wird gestartet...');
+      }
     } catch (err: any) {
       console.warn('handleGoogle error:', err);
-      const code = err?.code || '';
-      const msg = err?.message || '';
-
-      if (code === 'auth/popup-closed-by-user') {
-        setLocalError('Das Google-Anmeldefenster wurde geschlossen. Bitte versuche es erneut oder nutze unten die E-Mail-Anmeldung.');
-      } else if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
-        const host = typeof window !== 'undefined' ? window.location.hostname : 'diese Domain';
-        setLocalError(
-          `Domain nicht autorisiert: „${host}“ muss in deinem Firebase-Projekt (neat-accumulator-75wls) unter „Authentication ➔ Einstellungen ➔ Autorisierte Domains“ eingetragen werden. Tipp: Du kannst dich sofort alternativ mit E-Mail & Passwort anmelden!`
-        );
-      } else if (code === 'auth/popup-blocked') {
-        setLocalError('Das Google-Fenster wurde vom Browser/Popup-Blocker blockiert. Bitte erlaube Popups für diese Seite oder nutze die E-Mail-Anmeldung.');
-      } else if (code === 'auth/operation-not-allowed') {
-        setLocalError('Google-Anmeldung ist in der Firebase-Konsole noch nicht aktiviert. Bitte aktiviere den Anbieter „Google“ in der Firebase Console.');
-      } else if (code === 'auth/network-request-failed') {
-        setLocalError('Netzwerkfehler: Bitte überprüfe deine Internetverbindung und versuche es erneut.');
-      } else {
-        setLocalError(msg || 'Google-Login fehlgeschlagen. Bitte versuche es mit E-Mail und Passwort.');
-      }
+      setGoogleErrorCode(err?.code || null);
+      setLocalError(formatGoogleAuthError(err));
     } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleGoogleRedirectFallback = async () => {
+    setIsSubmitting(true);
+    setLocalError(null);
+    setGoogleErrorCode(null);
+    setSuccessMessage('Weiterleitung zu Google wird gestartet...');
+    clearAuthError();
+    try {
+      await loginWithGoogleRedirect();
+    } catch (err: any) {
+      setSuccessMessage(null);
+      setGoogleErrorCode(err?.code || null);
+      setLocalError(formatGoogleAuthError(err));
       setIsSubmitting(false);
     }
   };
@@ -348,7 +357,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, isClosabl
           <div className="mb-4 p-3 bg-rose-500/20 border border-rose-500/40 rounded-xl text-rose-300 text-xs leading-relaxed space-y-2">
             <p>{currentError}</p>
             {currentError.includes('Domain nicht autorisiert') && typeof window !== 'undefined' && (
-              <div className="pt-1 flex items-center gap-2">
+              <div className="pt-1 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
@@ -359,6 +368,27 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, isClosabl
                   className="px-2.5 py-1 rounded bg-rose-500/30 hover:bg-rose-500/50 text-white font-medium text-[11px] transition-colors cursor-pointer"
                 >
                   {copiedDomain ? 'Domain kopiert! ✓' : `Domain kopieren (${window.location.hostname})`}
+                </button>
+                <a
+                  href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2.5 py-1 rounded bg-white/15 hover:bg-white/25 text-white font-medium text-[11px] transition-colors"
+                >
+                  Firebase Console öffnen ↗
+                </a>
+              </div>
+            )}
+            {(googleErrorCode === 'auth/popup-blocked' ||
+              googleErrorCode === 'auth/operation-not-supported-in-this-environment') && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={handleGoogleRedirectFallback}
+                  disabled={isSubmitting}
+                  className="px-2.5 py-1 rounded bg-white/15 hover:bg-white/25 text-white font-medium text-[11px] transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  Stattdessen per Google-Weiterleitung versuchen
                 </button>
               </div>
             )}
@@ -497,7 +527,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, isClosabl
                     <span>Warum kommt manchmal keine E-Mail an?</span>
                   </div>
                   <ul className="text-[11px] text-[#A1A1A6] list-disc list-inside space-y-1 leading-relaxed">
-                    <li>Prüfe deinen <strong>Spam- / Junk-Ordner</strong> (Absender: <code className="text-[10px] text-gray-300">noreply@aerial-key-psmzh.firebaseapp.com</code>).</li>
+                    <li>Prüfe deinen <strong>Spam- / Junk-Ordner</strong> (Absender: <code className="text-[10px] text-gray-300">noreply@{firebaseConfig.authDomain}</code>).</li>
                     <li>Manche E-Mail-Provider filtern Systemmails heraus oder verzögern sie um einige Minuten.</li>
                     <li><strong>Beste Lösung:</strong> Klicke oben auf <strong>„⚡ Sofort neu setzen“</strong> – damit benötigst du keine E-Mail und bist sofort startklar!</li>
                   </ul>

@@ -33,7 +33,7 @@ import {
   calculateNextReviewDate,
   calculateResetReviewDate,
 } from '../utils/leitner';
-import { speakThai, isThaiAudioEnabled, setThaiAudioEnabled } from '../utils/thaiAudio';
+import { speakThai, isThaiAudioEnabled, setThaiAudioEnabled, type ThaiAudioStatus } from '../utils/thaiAudio';
 import { EditVocabModal } from './EditVocabModal';
 import { saveStudySession } from '../services/statsService';
 import { ToneVisualizer } from './ToneVisualizer';
@@ -885,12 +885,40 @@ export const StudySession: React.FC<StudySessionProps> = ({
   const [showCardMenu, setShowCardMenu] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [copiedTarget, setCopiedTarget] = useState<'question' | 'answer' | null>(null);
+  const [audioIssueMessage, setAudioIssueMessage] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const cardMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    const handleAudioStatus = (event: Event) => {
+      const detail = (event as CustomEvent<ThaiAudioStatus>).detail;
+      if (!detail) return;
+      if (detail.ok) {
+        setAudioIssueMessage(null);
+      } else if (detail.reason === 'no_thai_voice') {
+        setAudioIssueMessage(
+          'Keine Thai-Stimme im Gerät/Browser gefunden. Bitte in den Geräte-Einstellungen unter Sprachausgabe / Bedienungshilfen Thai herunterladen.'
+        );
+      } else if (detail.reason === 'unsupported') {
+        setAudioIssueMessage('Dieser Browser unterstützt keine integrierte Sprachausgabe.');
+      } else if (detail.reason === 'autoplay_blocked') {
+        setAudioIssueMessage(
+          'Tippe einmal auf „Anhören“, um die Audioausgabe in diesem Browser zu aktivieren.'
+        );
+      } else if (detail.reason === 'playback_failed') {
+        setAudioIssueMessage(
+          'Audio konnte nicht gestartet werden. Bitte Lautstärke/Stummschalter prüfen und erneut auf „Anhören“ tippen.'
+        );
+      }
+    };
+    window.addEventListener('thai-hasis-audio-status', handleAudioStatus);
+    return () => window.removeEventListener('thai-hasis-audio-status', handleAudioStatus);
+  }, []);
+
+  useEffect(() => {
     setShowCardMenu(false);
     setCopiedTarget(null);
+    setAudioIssueMessage(null);
   }, [currentIndex]);
 
   useEffect(() => {
@@ -1061,8 +1089,9 @@ export const StudySession: React.FC<StudySessionProps> = ({
 
   const handlePlayAudio = () => {
     if (!effectiveAudioEnabled) return;
+    setAudioIssueMessage(null);
     if (vocab?.thai) {
-      speakThai(vocab.thai);
+      speakThai(vocab.thai, undefined, 0.95, { force: true });
     }
   };
 
@@ -1725,6 +1754,11 @@ export const StudySession: React.FC<StudySessionProps> = ({
                           )}
                         </button>
                       </div>
+                      {audioIssueMessage && (
+                        <p className="mt-2 text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-xl px-2.5 py-1.5 leading-snug">
+                          {audioIssueMessage}
+                        </p>
+                      )}
                     </>
                   );
                 })()}
@@ -1957,6 +1991,11 @@ export const StudySession: React.FC<StudySessionProps> = ({
                             </span>
                           )}
                         </div>
+                        {audioIssueMessage && (
+                          <p className="mt-2 text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-xl px-2.5 py-1.5 leading-snug">
+                            {audioIssueMessage}
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>

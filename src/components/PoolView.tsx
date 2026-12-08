@@ -869,7 +869,7 @@ export const PoolView: React.FC<PoolViewProps> = ({
                             {/* Audio pronunciation icon */}
                             <button
                               type="button"
-                              onClick={() => speakThai(vocab.thai)}
+                              onClick={() => speakThai(vocab.thai, undefined, 0.95, { force: true })}
                               className={`p-1 rounded-full transition-colors cursor-pointer ${
                                 effectiveAudioEnabled
                                   ? 'text-[#71717A] hover:text-white'

@@ -11,8 +11,10 @@ import {
   signInWithRedirect,
   getRedirectResult,
   sendPasswordResetEmail as fbSendPasswordResetEmail,
+  type User,
 } from 'firebase/auth';
 import { auth, db, testConnection } from '../firebase/config';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 
 export const ADMIN_EMAILS = ['r33dbull33@gmail.com'];
@@ -45,7 +47,8 @@ interface AuthContextType {
   loading: boolean;
   isGuest: boolean;
   isAdmin: boolean;
-  loginWithGoogle: () => Promise<void>;
+  loginWithGoogle: () => Promise<'popup' | 'redirect'>;
+  loginWithGoogleRedirect: () => Promise<void>;
   loginWithEmail: (email: string, pass: string) => Promise<void>;
   registerWithEmail: (email: string, pass: string, registrationCode: string, displayName?: string) => Promise<void>;
   resetPasswordDirect: (email: string, registrationCode: string, newPassword: string) => Promise<{ message: string }>;
@@ -61,6 +64,53 @@ const LOCAL_ACCOUNTS_KEY = 'thai_hasis_accounts_v1';
 const LEGACY_ACCOUNTS_KEY = 'phase6_accounts_v1';
 const ACTIVE_SESSION_KEY = 'thai_hasis_active_user_v1';
 const LEGACY_SESSION_KEY = 'phase6_active_user_v1';
+const GOOGLE_REDIRECT_PENDING_KEY = 'thai_hasis_google_redirect_pending';
+const GOOGLE_REDIRECT_FAILED_KEY = 'thai_hasis_google_redirect_failed';
+
+export function formatGoogleAuthError(err: any): string {
+  const code = err?.code || '';
+  const msg = err?.message || '';
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'diese Domain';
+  const projectId = firebaseConfig.projectId || 'Firebase';
+
+  if (code === 'auth/popup-closed-by-user') {
+    return 'Das Google-Anmeldefenster wurde geschlossen. Bitte tippe erneut auf „Mit Google anmelden“.';
+  }
+  if (code === 'auth/cancelled-popup-request') {
+    return 'Es war bereits ein Google-Anmeldefenster geöffnet. Bitte versuche es noch einmal.';
+  }
+  if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
+    return `Domain nicht autorisiert: „${host}“ muss in deinem Firebase-Projekt (${projectId}) unter „Authentication ➔ Einstellungen ➔ Autorisierte Domains“ eingetragen werden. Tipp: Du kannst dich alternativ direkt mit E-Mail & Passwort anmelden!`;
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Das Google-Fenster wurde vom Browser/Popup-Blocker blockiert. Bitte erlaube Popups für diese Seite, nutze „Per Weiterleitung versuchen“ oder melde dich per E-Mail an.';
+  }
+  if (code === 'auth/operation-not-supported-in-this-environment') {
+    return 'Google-Popup wird in diesem Browser-Modus nicht direkt unterstützt. Bitte öffne die Seite direkt in Safari/Chrome oder nutze die Weiterleitung / E-Mail-Anmeldung.';
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return 'Google-Anmeldung ist in der Firebase-Konsole noch nicht aktiviert. Bitte aktiviere den Anbieter „Google“ in Firebase Authentication.';
+  }
+  if (code === 'auth/invalid-api-key' || msg.includes('api-key-not-valid')) {
+    return 'Ungültiger Firebase API-Schlüssel. Bitte prüfe die Firebase-Konfiguration oder setze einen gespeicherten Browser-Schlüssel zurück.';
+  }
+  if (code === 'auth/missing-initial-state' || msg.toLowerCase().includes('missing initial state')) {
+    return 'Dein Browser blockiert Cookies/Speicher für die Google-Weiterleitung (häufig bei iOS Safari oder privatem Tab). Bitte erlaube Popups und versuche es direkt oder melde dich per E-Mail an.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Netzwerkfehler: Bitte überprüfe deine Internetverbindung und versuche es erneut.';
+  }
+  if (code === 'auth/account-exists-with-different-credential') {
+    return 'Für diese E-Mail existiert bereits ein Konto mit einer anderen Anmeldemethode. Bitte melde dich mit E-Mail & Passwort an.';
+  }
+  if (code === 'auth/user-disabled') {
+    return 'Dieses Benutzerkonto wurde deaktiviert.';
+  }
+  if (code === 'auth/internal-error') {
+    return 'Interner Google-Anmeldefehler (z. B. blockierte Drittanbieter-Cookies oder nicht autorisierte Domain). Bitte erlaube Popups oder melde dich per E-Mail an.';
+  }
+  return msg || 'Google-Anmeldung fehlgeschlagen. Bitte versuche es erneut oder nutze E-Mail & Passwort.';
+}
 
 // SHA-256 hash of the required registration code (stored only as hash):
 const REGISTRATION_CODE_HASH = '37c9951b34c6841108e527f77a53325ec68e8ec98a07bb6a68e73c1a1436f68d';
@@ -168,13 +218,74 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
+    let isMounted = true;
+    let redirectSettled = false;
+    let latestFirebaseUser: User | null | undefined = undefined;
+
     // Run connection test on boot
     testConnection().catch(() => {});
 
-    // Check for redirect result from Google sign-in (e.g. mobile browsers / iOS PWA)
+    const applyAuthState = (currentUser: User | null) => {
+      if (!isMounted) return;
+
+      if (currentUser && !currentUser.isAnonymous) {
+        const authUser: AuthUser = {
+          uid: currentUser.uid,
+          email: currentUser.email,
+          displayName: currentUser.displayName,
+          isAnonymous: false,
+          photoURL: currentUser.photoURL,
+          isAdmin: checkIsAdmin(currentUser.email),
+        };
+        setUser(authUser);
+        try {
+          localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(authUser));
+        } catch {}
+        setLoading(false);
+        return;
+      }
+
+      // Wait until getRedirectResult settles before finalizing unauthenticated state
+      if (!redirectSettled) {
+        return;
+      }
+
+      // If we don't have a Firebase user, check if a registered local user was signed in
+      try {
+        const stored = localStorage.getItem(ACTIVE_SESSION_KEY) || localStorage.getItem(LEGACY_SESSION_KEY);
+        if (stored) {
+          const parsed = JSON.parse(stored) as AuthUser;
+          if (parsed && !parsed.isAnonymous) {
+            const enriched: AuthUser = {
+              ...parsed,
+              isAdmin: checkIsAdmin(parsed.email),
+            };
+            setUser(enriched);
+            setLoading(false);
+            return;
+          }
+        }
+      } catch {}
+
+      // Not authenticated -> no access for guests
+      setUser(null);
+      setLoading(false);
+    };
+
+    // Check for redirect result from Google sign-in
     getRedirectResult(auth)
       .then(async (result) => {
+        let wasPending = false;
+        try {
+          wasPending = sessionStorage.getItem(GOOGLE_REDIRECT_PENDING_KEY) === '1';
+          sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+        } catch {}
+
         if (result?.user && !result.user.isAnonymous) {
+          try {
+            sessionStorage.removeItem(GOOGLE_REDIRECT_FAILED_KEY);
+          } catch {}
+
           const authUser: AuthUser = {
             uid: result.user.uid,
             email: result.user.email,
@@ -183,7 +294,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             photoURL: result.user.photoURL,
             isAdmin: checkIsAdmin(result.user.email),
           };
-          setUser(authUser);
+          if (isMounted) {
+            setAuthError(null);
+            setUser(authUser);
+          }
           try {
             localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(authUser));
           } catch {}
@@ -204,53 +318,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               );
             } catch {}
           }
+        } else if (wasPending && !auth.currentUser && isMounted) {
+          try {
+            sessionStorage.setItem(GOOGLE_REDIRECT_FAILED_KEY, '1');
+          } catch {}
+          setAuthError(
+            'Die Google-Weiterleitung wurde von deinem Browser abgebrochen (z. B. blockierte Drittanbieter-Cookies oder fehlende Weiterleitungs-URL). Bitte erlaube Popups für diese Seite oder melde dich per E-Mail an.'
+          );
         }
       })
       .catch((err) => {
         console.warn('Google redirect result error:', err);
+        try {
+          sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+          sessionStorage.setItem(GOOGLE_REDIRECT_FAILED_KEY, '1');
+        } catch {}
+        if (isMounted) {
+          setAuthError(formatGoogleAuthError(err));
+        }
+      })
+      .finally(() => {
+        redirectSettled = true;
+        if (latestFirebaseUser !== undefined) {
+          applyAuthState(latestFirebaseUser);
+        }
       });
 
     // Listen to Firebase auth changes
-    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
-      if (currentUser && !currentUser.isAnonymous) {
-        const authUser: AuthUser = {
-          uid: currentUser.uid,
-          email: currentUser.email,
-          displayName: currentUser.displayName,
-          isAnonymous: false,
-          photoURL: currentUser.photoURL,
-          isAdmin: checkIsAdmin(currentUser.email),
-        };
-        setUser(authUser);
-        try {
-          localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(authUser));
-        } catch {}
-        setLoading(false);
-      } else {
-        // If we don't have a Firebase user, check if a registered local user was signed in
-        try {
-          const stored = localStorage.getItem(ACTIVE_SESSION_KEY) || localStorage.getItem(LEGACY_SESSION_KEY);
-          if (stored) {
-            const parsed = JSON.parse(stored) as AuthUser;
-            if (parsed && !parsed.isAnonymous) {
-              const enriched: AuthUser = {
-                ...parsed,
-                isAdmin: checkIsAdmin(parsed.email),
-              };
-              setUser(enriched);
-              setLoading(false);
-              return;
-            }
-          }
-        } catch {}
-
-        // Not authenticated -> no access for guests
-        setUser(null);
-        setLoading(false);
-      }
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      latestFirebaseUser = currentUser;
+      applyAuthState(currentUser);
     });
 
-    return () => unsubscribe();
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
   }, []);
 
   const registerWithEmail = async (
@@ -418,7 +521,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const loginWithGoogle = async () => {
+  const loginWithGoogleRedirect = async (): Promise<void> => {
+    setAuthError(null);
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    try {
+      sessionStorage.setItem(GOOGLE_REDIRECT_PENDING_KEY, '1');
+      sessionStorage.removeItem(GOOGLE_REDIRECT_FAILED_KEY);
+    } catch {}
+    try {
+      await signInWithRedirect(auth, provider);
+    } catch (err: any) {
+      try {
+        sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+        sessionStorage.setItem(GOOGLE_REDIRECT_FAILED_KEY, '1');
+      } catch {}
+      const msg = formatGoogleAuthError(err);
+      setAuthError(msg);
+      throw err;
+    }
+  };
+
+  const loginWithGoogle = async (): Promise<'popup' | 'redirect'> => {
     setAuthError(null);
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
@@ -432,20 +556,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       typeof navigator !== 'undefined' &&
       /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
-    // If running inside iOS standalone PWA, multi-window popups are restricted by WebKit.
-    // Use redirect flow directly for reliable experience.
-    if (isStandalone && isMobile) {
-      try {
-        await signInWithRedirect(auth, provider);
-        return;
-      } catch (redirectErr) {
-        console.warn('Direct signInWithRedirect error:', redirectErr);
-        throw redirectErr;
-      }
-    }
+    const isInIframe =
+      typeof window !== 'undefined' &&
+      (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
 
+    // Always prefer signInWithPopup first (even on mobile & standalone PWA),
+    // called synchronously inside the user tap so popups aren't rejected as async.
     try {
       const res = await signInWithPopup(auth, provider);
+      try {
+        sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+        sessionStorage.removeItem(GOOGLE_REDIRECT_FAILED_KEY);
+      } catch {}
+
       const authUser: AuthUser = {
         uid: res.user.uid,
         email: res.user.email,
@@ -475,25 +604,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           );
         } catch {}
       }
+      return 'popup';
     } catch (err: any) {
       console.warn('Google sign-in popup error:', err);
 
-      // On mobile or when popups are blocked by browser, fallback seamlessly to redirect
+      let redirectAlreadyFailed = false;
+      try {
+        redirectAlreadyFailed = sessionStorage.getItem(GOOGLE_REDIRECT_FAILED_KEY) === '1';
+      } catch {}
+
+      // Only auto-fallback to redirect when running as a top-level standalone mobile PWA
+      // where popups are genuinely unsupported/blocked by the OS shell.
+      // Never redirect on auth/unauthorized-domain, popup-closed-by-user, iframes, or after a failed redirect.
       if (
-        isMobile ||
-        err?.code === 'auth/popup-blocked' ||
-        err?.code === 'auth/operation-not-supported-in-this-environment'
+        isStandalone &&
+        isMobile &&
+        !isInIframe &&
+        !redirectAlreadyFailed &&
+        (err?.code === 'auth/popup-blocked' ||
+          err?.code === 'auth/operation-not-supported-in-this-environment')
       ) {
         try {
-          console.info('Attempting fallback to signInWithRedirect...');
+          sessionStorage.setItem(GOOGLE_REDIRECT_PENDING_KEY, '1');
           await signInWithRedirect(auth, provider);
-          return;
-        } catch (redirectErr) {
+          return 'redirect';
+        } catch (redirectErr: any) {
           console.warn('Fallback signInWithRedirect failed:', redirectErr);
+          try {
+            sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+            sessionStorage.setItem(GOOGLE_REDIRECT_FAILED_KEY, '1');
+          } catch {}
+          const redirectMsg = formatGoogleAuthError(redirectErr);
+          setAuthError(redirectMsg);
+          throw redirectErr;
         }
       }
 
-      const msg = err?.message || 'Google-Anmeldung fehlgeschlagen.';
+      const msg = formatGoogleAuthError(err);
       setAuthError(msg);
       throw err;
     }
@@ -664,6 +811,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isGuest: !user,
         isAdmin: checkIsAdmin(user?.email),
         loginWithGoogle,
+        loginWithGoogleRedirect,
         loginWithEmail,
         registerWithEmail,
         resetPasswordDirect,

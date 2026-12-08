@@ -24,20 +24,63 @@ export function setThaiAudioEnabled(enabled: boolean): void {
   } catch {}
 }
 
+export interface ThaiAudioStatus {
+  ok: boolean;
+  reason?: 'unsupported' | 'no_thai_voice' | 'playback_failed' | 'muted' | 'autoplay_blocked';
+  voicesCount?: number;
+  thaiVoicesCount?: number;
+  errorCode?: string;
+}
+
+function emitAudioStatus(status: ThaiAudioStatus): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent<ThaiAudioStatus>('thai-hasis-audio-status', { detail: status }));
+  } catch {}
+}
+
+let sharedAudioEl: HTMLAudioElement | null = null;
+let activePlaybackToken = 0;
+
 let cachedThaiVoice: SpeechSynthesisVoice | null = null;
 let activeUtterance: SpeechSynthesisUtterance | null = null;
-let pendingSpeakTimer: number | null = null;
+let startWatchdogTimer: number | null = null;
+let keepAliveTimer: number | null = null;
+const failedVoiceURIs = new Set<string>();
 
-function findBestThaiVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
-  if (!voices || voices.length === 0) return null;
-  const thaiVoices = voices.filter((v) => {
+function getSharedAudioElement(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!sharedAudioEl) {
+    sharedAudioEl = new Audio();
+    sharedAudioEl.preload = 'auto';
+  }
+  return sharedAudioEl;
+}
+
+function clearPlaybackTimers(): void {
+  if (typeof window === 'undefined') return;
+  if (startWatchdogTimer !== null) {
+    window.clearTimeout(startWatchdogTimer);
+    startWatchdogTimer = null;
+  }
+  if (keepAliveTimer !== null) {
+    window.clearInterval(keepAliveTimer);
+    keepAliveTimer = null;
+  }
+}
+
+function getThaiVoices(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice[] {
+  if (!voices || voices.length === 0) return [];
+  return voices.filter((v) => {
     const lang = (v.lang || '').toLowerCase().replace('_', '-');
     return lang === 'th' || lang.startsWith('th-');
   });
+}
+
+function findBestThaiVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+  const thaiVoices = getThaiVoices(voices).filter((v) => !failedVoiceURIs.has(v.voiceURI));
   if (thaiVoices.length === 0) return null;
 
-  // Prefer reliable local OS voices (avoid Siri voices on iOS WebKit which often fail silently in PWAs/iframes)
-  // and avoid uncached cloud voices when a local voice is available.
   const localNonSiri = thaiVoices.filter((v) => v.localService && !/siri/i.test(v.name));
   if (localNonSiri.length > 0) {
     return (
@@ -73,7 +116,7 @@ if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
   } catch {}
 }
 
-// Direct phonetic mappings for standalone vowel symbols and special signs
+// Direct phonetic mappings for standalone vowel symbols, consonants, and tone/special signs
 const SPECIAL_AUDIO_MAP: Record<string, string> = {
   '-ะ': 'สะระ อะ',
   '◌ะ': 'สะระ อะ',
@@ -142,7 +185,7 @@ const SPECIAL_AUDIO_MAP: Record<string, string> = {
   'ไ': 'สะระ ไอ ไม้มลาย',
   'เ-า': 'สะระ เอา',
   'เา': 'สะระ เอา',
-  // Consonants 1-44 (single letters speak their full official Thai name)
+  // Consonants 1-44
   'ก': 'ก ไก่',
   'ข': 'ข ไข่',
   'ฃ': 'ฃ ขวด',
@@ -219,53 +262,12 @@ const SPECIAL_AUDIO_MAP: Record<string, string> = {
   'ฤๅ': 'ตัวรือ',
   'ฦ': 'ตัวลึ',
   'ฦๅ': 'ตัวลือ',
-
-  // Complex words & Pali/Sanskrit compounds requiring clear syllabification in TTS
-  'พิพิธภัณฑ์': 'พิพิดทะพัน',
-  'พิพิธภัณฑสถาน': 'พิพิดทะพันทะสะถาน',
-  'อนุสาวรีย์': 'อะนุสาวะรี',
-  'มหาวิทยาลัย': 'มะหาวิดทะยาลัย',
-  'ไปรษณีย์': 'ไปรสะนี',
-  'สวนสาธารณะ': 'สวนสาทาระนะ',
-  'สาธารณะ': 'สาทาระนะ',
-  'สะพานลอย': 'สะพานลอย',
-  'ท่าอากาศยาน': 'ท่าอากาดสะยาน',
-
-  // Problematic everyday words & English loanwords in standard Web Speech API TTS
-  // "เชฟ" (Chef) ends with 'ฟ' (unreleased foreign coda); Royal Institute phonetics is 'เช้บ' (Mae Kop, high tone [chêp])
-  'เชฟ': 'เช้บ',
-  // Standalone "ข้าว" in Web Speech engines suffers from pitch-drop clipping and vocoder fluttering;
-  // "ค่าว" (/kʰâːw/) is an exact 100% homophone (identical IPA, falling tone, aspirated velar stop) that synthesizes cleanly
-  'ข้าว': 'ค่าว',
-  'กอล์ฟ': 'ก๊อบ',
-  'ลิฟต์': 'ลิบ',
-  'เซฟ': 'เซ้บ',
-  'บอร์ด': 'บอด',
-  'การ์ด': 'กาด',
-  'เสิร์ฟ': 'เสิบ',
-  'บุฟเฟต์': 'บุบเฟ่',
-  'บุฟเฟ่ต์': 'บุบเฟ่',
-  'คอนเสิร์ต': 'คอนเสิด',
-  'คอมพิวเตอร์': 'คอมพิวเต้อ',
-  'อินเทอร์เน็ต': 'อินเทอเน็ต',
-  'ออฟฟิศ': 'อ๊อฟฟิด',
-  'ออฟฟิส': 'อ๊อฟฟิด',
-  'ไอศกรีม': 'ไอสะกรีม',
-  'ไอศครีม': 'ไอสะครีม',
-  'แซนด์วิช': 'แซนวิด',
-  'ช็อกโกแลต': 'ช็อกโกแลต',
-  'แอปเปิ้ล': 'แอบเปิ้ล',
-  'โพสต์': 'โพด',
-  'เว็บไซต์': 'เว็บไซ',
 };
 
-// Regex replacements applied within phrases/sentences for words Thai TTS engines typically choke on
-const TTS_PHONETIC_REPLACEMENTS: Array<[RegExp, string]> = [
-  // "เชฟ" -> "เช้บ" (Mae Kop, high tone [chêp])
+// Phonetic overrides only for offline Web Speech API fallback where OS TTS vocoders mispronounce loanwords
+const WEB_SPEECH_PHONETIC_REPLACEMENTS: Array<[RegExp, string]> = [
   [/เชฟ/g, 'เช้บ'],
-  // Standalone or word-bounded "ข้าว" -> "ค่าว" (exact homophone with clean falling tone)
   [/(^|[\s,.\-—–/])ข้าว(?=$|[\s,.\-—–/])/g, '$1ค่าว'],
-  // Common English loanwords with foreign codas
   [/กอล์ฟ/g, 'ก๊อบ'],
   [/ลิฟต์/g, 'ลิบ'],
   [/เซฟ/g, 'เซ้บ'],
@@ -284,8 +286,229 @@ const TTS_PHONETIC_REPLACEMENTS: Array<[RegExp, string]> = [
   [/เว็บไซต์/g, 'เว็บไซ'],
 ];
 
+function prepareSpeechTexts(rawInput: string): { naturalText: string; webSpeechText: string } {
+  const rawText = autocorrectThaiTypingOrder(rawInput || '').trim();
+  if (!rawText) return { naturalText: '', webSpeechText: '' };
+
+  let targetText = rawText;
+
+  if (SPECIAL_AUDIO_MAP[rawText]) {
+    targetText = SPECIAL_AUDIO_MAP[rawText];
+  } else {
+    const parenMatch = rawText.match(/^([^\(\[\{（【]+)[\(\[\{（【]([^\)\]\}）】]+)[\)\]\}）】]/);
+    if (parenMatch) {
+      const beforeParen = parenMatch[1].trim();
+      const insideParen = parenMatch[2].trim();
+
+      if (!/[ก-๙]/.test(insideParen)) {
+        targetText = beforeParen;
+      } else {
+        const cleanBefore = beforeParen.replace(/[\s\-\u25CC\u25CB]/g, '');
+        if (cleanBefore.length <= 3) {
+          targetText = insideParen;
+        } else {
+          targetText = beforeParen;
+        }
+      }
+    } else {
+      const cleanSymbol = rawText.replace(/[\u25CC\u25CB\u25CF\s\-]/g, '');
+      if (cleanSymbol && SPECIAL_AUDIO_MAP[cleanSymbol]) {
+        targetText = SPECIAL_AUDIO_MAP[cleanSymbol];
+      }
+    }
+  }
+
+  const normalizeVowelWords = (s: string) =>
+    s
+      .replace(/^สระ/g, 'สะระ ')
+      .replace(/\s*สระ([^\s])/g, ' สะระ $1')
+      .replace(/\bสระ\b/g, 'สะระ')
+      .replace(/สะระ\s*ใอม้วน/g, 'สะระ ไอ ไม้ม้วน')
+      .replace(/สะระ\s*ไอไม้มลาย/g, 'สะระ ไอ ไม้มลาย')
+      .replace(/\s*[\/;\n]\s*/g, ', ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const naturalText = normalizeVowelWords(targetText);
+
+  let webTarget = targetText;
+  for (const [pattern, replacement] of WEB_SPEECH_PHONETIC_REPLACEMENTS) {
+    webTarget = webTarget.replace(pattern, replacement);
+  }
+  const webSpeechText = normalizeVowelWords(webTarget);
+
+  return { naturalText, webSpeechText };
+}
+
+function speakWithWebSpeech(
+  speechText: string,
+  rate: number,
+  finishOnce: () => void,
+  token: number
+): boolean {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    emitAudioStatus({ ok: false, reason: 'unsupported' });
+    finishOnce();
+    return false;
+  }
+
+  try {
+    const synth = window.speechSynthesis;
+    clearPlaybackTimers();
+
+    const allVoices = synth.getVoices();
+    const thaiVoices = getThaiVoices(allVoices);
+    if (!cachedThaiVoice || failedVoiceURIs.has(cachedThaiVoice.voiceURI)) {
+      cachedThaiVoice = findBestThaiVoice(allVoices);
+    }
+
+    const speakWithVoice = (voiceToUse: SpeechSynthesisVoice | null, allowFallbackRetry: boolean) => {
+      if (token !== activePlaybackToken) return;
+
+      const utt = new SpeechSynthesisUtterance(speechText);
+      utt.lang = 'th-TH';
+      utt.rate = rate;
+      utt.pitch = 1.0;
+
+      if (voiceToUse) {
+        utt.voice = voiceToUse;
+      }
+
+      let hasStarted = false;
+
+      utt.onstart = () => {
+        if (activeUtterance !== utt || token !== activePlaybackToken) return;
+        hasStarted = true;
+        if (startWatchdogTimer !== null) {
+          window.clearTimeout(startWatchdogTimer);
+          startWatchdogTimer = null;
+        }
+        emitAudioStatus({
+          ok: true,
+          voicesCount: allVoices.length,
+          thaiVoicesCount: thaiVoices.length,
+        });
+
+        if (keepAliveTimer !== null) {
+          window.clearInterval(keepAliveTimer);
+        }
+        keepAliveTimer = window.setInterval(() => {
+          try {
+            if (synth.speaking && synth.paused) {
+              synth.resume();
+            }
+          } catch {}
+        }, 5000);
+      };
+
+      utt.onend = () => {
+        if (activeUtterance === utt) {
+          activeUtterance = null;
+        }
+        finishOnce();
+      };
+
+      utt.onerror = (event) => {
+        if (activeUtterance !== utt || token !== activePlaybackToken) return;
+        activeUtterance = null;
+        clearPlaybackTimers();
+
+        const errType = (event as SpeechSynthesisErrorEvent | undefined)?.error || 'unknown';
+        if (errType === 'canceled' || errType === 'interrupted') {
+          finishOnce();
+          return;
+        }
+
+        if (voiceToUse) {
+          failedVoiceURIs.add(voiceToUse.voiceURI);
+          cachedThaiVoice = null;
+        }
+
+        if (allowFallbackRetry && voiceToUse) {
+          const nextVoice = findBestThaiVoice(synth.getVoices());
+          speakWithVoice(nextVoice !== voiceToUse ? nextVoice : null, false);
+          return;
+        }
+
+        const freshVoices = synth.getVoices();
+        const freshThaiCount = getThaiVoices(freshVoices).length;
+        emitAudioStatus({
+          ok: false,
+          reason: freshThaiCount === 0 ? 'no_thai_voice' : 'playback_failed',
+          voicesCount: freshVoices.length,
+          thaiVoicesCount: freshThaiCount,
+          errorCode: errType,
+        });
+        finishOnce();
+      };
+
+      activeUtterance = utt;
+
+      if (synth.speaking || synth.pending) {
+        try {
+          synth.cancel();
+        } catch {}
+      }
+      if (synth.paused) {
+        try {
+          synth.resume();
+        } catch {}
+      }
+
+      synth.speak(utt);
+
+      if (synth.paused) {
+        try {
+          synth.resume();
+        } catch {}
+      }
+
+      startWatchdogTimer = window.setTimeout(() => {
+        startWatchdogTimer = null;
+        if (activeUtterance !== utt || hasStarted || token !== activePlaybackToken) return;
+
+        if (voiceToUse) {
+          failedVoiceURIs.add(voiceToUse.voiceURI);
+          cachedThaiVoice = null;
+        }
+
+        try {
+          synth.cancel();
+        } catch {}
+
+        if (allowFallbackRetry && voiceToUse) {
+          const nextVoice = findBestThaiVoice(synth.getVoices());
+          speakWithVoice(nextVoice !== voiceToUse ? nextVoice : null, false);
+          return;
+        }
+
+        const freshVoices = synth.getVoices();
+        const freshThaiCount = getThaiVoices(freshVoices).length;
+        emitAudioStatus({
+          ok: false,
+          reason: freshThaiCount === 0 ? 'no_thai_voice' : 'playback_failed',
+          voicesCount: freshVoices.length,
+          thaiVoicesCount: freshThaiCount,
+          errorCode: 'start_timeout',
+        });
+        activeUtterance = null;
+        finishOnce();
+      }, 900);
+    };
+
+    speakWithVoice(cachedThaiVoice, Boolean(cachedThaiVoice));
+    return true;
+  } catch {
+    emitAudioStatus({ ok: false, reason: 'playback_failed' });
+    finishOnce();
+    return false;
+  }
+}
+
 /**
- * Plays Thai pronunciation using Web Speech API synthesis
+ * Plays Thai pronunciation cleanly across all mobile & desktop browsers.
+ * Uses server-backed /api/tts audio/mpeg via HTML5 <audio> synchronously inside the tap gesture,
+ * with automatic fallback to browser Web Speech API when offline.
  */
 export function speakThai(
   text: string,
@@ -303,7 +526,7 @@ export function speakThai(
     return false;
   }
 
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+  if (typeof window === 'undefined') {
     if (typeof onEndOrRate === 'function') {
       try {
         onEndOrRate();
@@ -312,193 +535,114 @@ export function speakThai(
     return false;
   }
 
-  try {
-    const synth = window.speechSynthesis;
-
-    if (pendingSpeakTimer !== null) {
-      window.clearTimeout(pendingSpeakTimer);
-      pendingSpeakTimer = null;
-    }
-
-    // 1. Correct any typing order quirks (e.g. vowel before tone mark or misplaced marks)
-    let rawText = autocorrectThaiTypingOrder(text || '').trim();
-    if (!rawText) {
-      if (typeof onEndOrRate === 'function') {
-        try { onEndOrRate(); } catch {}
-      }
-      return false;
-    }
-
-    let targetText = rawText;
-
-    // Check direct map for symbols or letters without parentheses
-    if (SPECIAL_AUDIO_MAP[rawText]) {
-      targetText = SPECIAL_AUDIO_MAP[rawText];
-    } else {
-      // Smart parenthetical handling:
-      // Case 1: "ก (ก ไก่)" or "-ิ (สระอิ)" or "่ (ไม้เอก)" -> before is short symbol (<= 3 chars), inside is Thai name -> speak inside!
-      // Case 2: "สวัสดีครับ (männlich)" or "กินข้าว (Essen)" -> inside is German/English note -> speak before!
-      // Case 3: "กินข้าว (รับประทานอาหาร)" -> before is full Thai word, inside is synonym/formal note -> speak before!
-      const parenMatch = rawText.match(/^([^\(\[\{（【]+)[\(\[\{（【]([^\)\]\}）】]+)[\)\]\}）】]/);
-      if (parenMatch) {
-        const beforeParen = parenMatch[1].trim();
-        const insideParen = parenMatch[2].trim();
-
-        // If inside parenthesis has NO Thai characters, speak the Thai word before it
-        if (!/[ก-๙]/.test(insideParen)) {
-          targetText = beforeParen;
-        } else {
-          // If before parenthesis is a single letter or short vowel/sign symbol (e.g. "ก", "-ิ", "่", "ฯลฯ"),
-          // then the parenthesis contains its spoken name (e.g. "ก ไก่", "สระอิ", "ไม้เอก"), so speak inside!
-          const cleanBefore = beforeParen.replace(/[\s\-\u25CC\u25CB]/g, '');
-          if (cleanBefore.length <= 3) {
-            targetText = insideParen;
-          } else {
-            targetText = beforeParen;
-          }
-        }
-      } else {
-        // Also check if stripping placeholder circles (◌) or leading hyphens matches SPECIAL_AUDIO_MAP
-        const cleanSymbol = rawText.replace(/[\u25CC\u25CB\u25CF\s\-]/g, '');
-        if (cleanSymbol && SPECIAL_AUDIO_MAP[cleanSymbol]) {
-          targetText = SPECIAL_AUDIO_MAP[cleanSymbol];
-        }
-      }
-    }
-
-    // Apply phonetic replacements for words TTS engines mispronounce (like เชฟ, ข้าว, loanwords)
-    for (const [pattern, replacement] of TTS_PHONETIC_REPLACEMENTS) {
-      targetText = targetText.replace(pattern, replacement);
-    }
-
-    // Phonetic normalization for vowels:
-    // In Thai, "สระ" (written without vowel after ส) causes TTS to cluster ส+ร into /s/ ("Sa" or "sam" for -ำ).
-    // Replacing with "สะระ " separates into two syllables /sà/ + /rà/ ("Sara"), avoiding the intrusive 'h/ch' of 'ห'.
-    targetText = targetText
-      .replace(/^สระ/g, 'สะระ ')
-      .replace(/\s*สระ([^\s])/g, ' สะระ $1')
-      .replace(/\bสระ\b/g, 'สะระ')
-      .replace(/สะระ\s*ใอม้วน/g, 'สะระ ไอ ไม้ม้วน')
-      .replace(/สะระ\s*ไอไม้มลาย/g, 'สะระ ไอ ไม้มลาย')
-      .replace(/\s+/g, ' ');
-
-    // Replace slashes or semicolons with commas to create a natural pause without reading punctuation
-    const speechText = targetText
-      .replace(/\s*[\/;\n]\s*/g, ', ')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (!speechText) {
-      if (typeof onEndOrRate === 'function') {
-        try { onEndOrRate(); } catch {}
-      }
-      return false;
-    }
-
-    // 0.95 provides the sweet spot: natural human pacing without the time-stretching vocoder flutter of <=0.85
-    let rate = 0.95;
-    if (typeof onEndOrRate === 'number') {
-      rate = onEndOrRate;
-    } else if (typeof rateParam === 'number') {
-      rate = rateParam;
-    }
-
-    const onEndCallback = typeof onEndOrRate === 'function' ? onEndOrRate : undefined;
-    let finished = false;
-    const finishOnce = () => {
-      if (finished) return;
-      finished = true;
-      if (onEndCallback) {
-        try { onEndCallback(); } catch {}
-      }
-    };
-
-    // Refresh Thai voice if not yet cached
-    if (!cachedThaiVoice) {
-      const voices = synth.getVoices();
-      cachedThaiVoice = findBestThaiVoice(voices);
-    }
-
-    const createUtterance = (withExplicitVoice: boolean): SpeechSynthesisUtterance => {
-      const utt = new SpeechSynthesisUtterance(speechText);
-      utt.lang = 'th-TH';
-      utt.rate = rate;
-      utt.pitch = 1.0;
-
-      if (withExplicitVoice && cachedThaiVoice) {
-        utt.voice = cachedThaiVoice;
-      }
-
-      utt.onend = () => {
-        if (activeUtterance === utt) {
-          activeUtterance = null;
-        }
-        finishOnce();
-      };
-
-      utt.onerror = (event) => {
-        if (activeUtterance === utt) {
-          activeUtterance = null;
-        }
-        const errType = (event as SpeechSynthesisErrorEvent | undefined)?.error;
-        // If explicit voice failed (e.g. uncached Siri / offline Google voice), retry once with default th-TH
-        if (withExplicitVoice && cachedThaiVoice && errType !== 'canceled' && errType !== 'interrupted') {
-          cachedThaiVoice = null;
-          const fallbackUtt = createUtterance(false);
-          activeUtterance = fallbackUtt;
-          try {
-            if (synth.paused) synth.resume();
-            synth.speak(fallbackUtt);
-            return;
-          } catch {}
-        }
-        finishOnce();
-      };
-
-      return utt;
-    };
-
-    const utterance = createUtterance(Boolean(cachedThaiVoice));
-
-    const startSpeech = () => {
-      if (synth.paused) {
-        try { synth.resume(); } catch {}
-      }
-      activeUtterance = utterance;
-      synth.speak(utterance);
-    };
-
-    // Avoid calling cancel() when idle, and delay slightly after cancel() when interrupting
-    // to prevent Chromium/WebKit from canceling the newly queued utterance.
-    if (synth.speaking || synth.pending) {
-      synth.cancel();
-      pendingSpeakTimer = window.setTimeout(() => {
-        pendingSpeakTimer = null;
-        startSpeech();
-      }, 60);
-    } else {
-      startSpeech();
-    }
-
-    return true;
-  } catch (err) {
-    console.warn('Speech synthesis error:', err);
+  const { naturalText, webSpeechText } = prepareSpeechTexts(text);
+  if (!naturalText) {
     if (typeof onEndOrRate === 'function') {
-      try { onEndOrRate(); } catch {}
+      try {
+        onEndOrRate();
+      } catch {}
     }
     return false;
   }
+
+  let rate = 0.95;
+  if (typeof onEndOrRate === 'number') {
+    rate = onEndOrRate;
+  } else if (typeof rateParam === 'number') {
+    rate = rateParam;
+  }
+  const clampedRate = Math.max(0.75, Math.min(1.4, rate));
+
+  // Cancel any previous playback immediately and issue a fresh token
+  stopThaiSpeech();
+  const token = ++activePlaybackToken;
+
+  const onEndCallback = typeof onEndOrRate === 'function' ? onEndOrRate : undefined;
+  let finished = false;
+  const finishOnce = () => {
+    if (finished) return;
+    finished = true;
+    clearPlaybackTimers();
+    if (onEndCallback) {
+      try {
+        onEndCallback();
+      } catch {}
+    }
+  };
+
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  const audio = getSharedAudioElement();
+
+  if (isOnline && audio) {
+    try {
+      const ttsUrl = `/api/tts?text=${encodeURIComponent(naturalText)}`;
+
+      audio.onplaying = () => {
+        if (token !== activePlaybackToken) return;
+        try {
+          audio.playbackRate = clampedRate;
+        } catch {}
+        emitAudioStatus({ ok: true });
+      };
+
+      audio.onended = () => {
+        if (token !== activePlaybackToken) return;
+        finishOnce();
+      };
+
+      audio.onerror = () => {
+        if (token !== activePlaybackToken) return;
+        speakWithWebSpeech(webSpeechText, rate, finishOnce, token);
+      };
+
+      audio.src = ttsUrl;
+      try {
+        audio.playbackRate = clampedRate;
+      } catch {}
+
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err: any) => {
+          if (token !== activePlaybackToken) return;
+          if (err?.name === 'AbortError') return;
+
+          if (err?.name === 'NotAllowedError') {
+            emitAudioStatus({ ok: false, reason: 'autoplay_blocked', errorCode: 'NotAllowedError' });
+            finishOnce();
+            return;
+          }
+
+          speakWithWebSpeech(webSpeechText, rate, finishOnce, token);
+        });
+      }
+
+      return true;
+    } catch {
+      return speakWithWebSpeech(webSpeechText, rate, finishOnce, token);
+    }
+  }
+
+  return speakWithWebSpeech(webSpeechText, rate, finishOnce, token);
 }
 
 /**
- * Stops any ongoing Thai speech synthesis
+ * Stops any ongoing Thai audio or speech synthesis
  */
 export function stopThaiSpeech(): void {
-  if (pendingSpeakTimer !== null && typeof window !== 'undefined') {
-    window.clearTimeout(pendingSpeakTimer);
-    pendingSpeakTimer = null;
-  }
+  activePlaybackToken++;
+  clearPlaybackTimers();
   activeUtterance = null;
+
+  if (sharedAudioEl) {
+    try {
+      sharedAudioEl.onplaying = null;
+      sharedAudioEl.onended = null;
+      sharedAudioEl.onerror = null;
+      sharedAudioEl.pause();
+      sharedAudioEl.currentTime = 0;
+    } catch {}
+  }
+
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();

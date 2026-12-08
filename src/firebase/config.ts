@@ -14,14 +14,14 @@ const getEnvOrLocalApiKey = (): string => {
   if ((import.meta.env as any)?.VITE_FIREBASEAPI) {
     return (import.meta.env as any).VITE_FIREBASEAPI;
   }
+  if (firebaseConfig.apiKey && firebaseConfig.apiKey.trim()) {
+    return firebaseConfig.apiKey.trim();
+  }
   if (typeof window !== 'undefined') {
     try {
       const localKey = localStorage.getItem('thai_hasis_firebase_api_key');
       if (localKey && localKey.trim()) return localKey.trim();
     } catch {}
-  }
-  if (firebaseConfig.apiKey && firebaseConfig.apiKey.trim()) {
-    return firebaseConfig.apiKey.trim();
   }
   return '';
 };

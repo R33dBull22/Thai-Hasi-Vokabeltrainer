@@ -229,7 +229,7 @@ export const ToneRuleTrainerModal: React.FC<ToneRuleTrainerModalProps> = ({
   // Play audio on new word or manual click
   const handlePlayAudio = (thaiWord: string = currentWord?.thai) => {
     if (!thaiWord) return;
-    speakThai(thaiWord);
+    speakThai(thaiWord, undefined, 0.95, { force: true });
   };
 
   // Reset step when advancing to next word

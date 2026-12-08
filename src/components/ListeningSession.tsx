@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Volume2,
   VolumeX,
@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { Vocabulary } from '../types/vocab';
-import { speakThai, stopThaiSpeech, isThaiAudioEnabled, setThaiAudioEnabled } from '../utils/thaiAudio';
+import { speakThai, stopThaiSpeech, isThaiAudioEnabled, setThaiAudioEnabled, type ThaiAudioStatus } from '../utils/thaiAudio';
 import { ToneVisualizer } from './ToneVisualizer';
 
 interface ListeningSessionProps {
@@ -56,6 +56,8 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
   const [score, setScore] = useState(0);
   const [isCompleted, setIsCompleted] = useState(false);
   const [wrongAnswers, setWrongAnswers] = useState<{ vocab: Vocabulary; chosen: string }[]>([]);
+  const [audioIssueMessage, setAudioIssueMessage] = useState<string | null>(null);
+  const lastSpokenIndexRef = useRef<number>(-1);
 
   const currentCard = cards[currentIndex];
 
@@ -111,6 +113,33 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
     return allList.sort(() => Math.random() - 0.5);
   }, [currentCard, poolVocabularies]);
 
+  // Listen for audio diagnostic status
+  useEffect(() => {
+    const handleAudioStatus = (event: Event) => {
+      const detail = (event as CustomEvent<ThaiAudioStatus>).detail;
+      if (!detail) return;
+      if (detail.ok) {
+        setAudioIssueMessage(null);
+      } else if (detail.reason === 'no_thai_voice') {
+        setAudioIssueMessage(
+          'Keine Thai-Stimme auf diesem Gerät gefunden. Bitte in den Geräte-Einstellungen Thai-Sprachausgabe herunterladen.'
+        );
+      } else if (detail.reason === 'unsupported') {
+        setAudioIssueMessage('Dieser Browser unterstützt keine integrierte Sprachausgabe.');
+      } else if (detail.reason === 'autoplay_blocked') {
+        setAudioIssueMessage(
+          'Tippe einmal auf „Anhören“, um die Audioausgabe auf diesem Gerät zu starten.'
+        );
+      } else if (detail.reason === 'playback_failed') {
+        setAudioIssueMessage(
+          'Bitte tippe auf den runden „Anhören“-Button und prüfe Lautstärke/Stummschalter.'
+        );
+      }
+    };
+    window.addEventListener('thai-hasis-audio-status', handleAudioStatus);
+    return () => window.removeEventListener('thai-hasis-audio-status', handleAudioStatus);
+  }, []);
+
   // Stop any audio on unmount
   useEffect(() => {
     return () => {
@@ -121,10 +150,16 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
   // Play audio for current card
   const handlePlayAudio = useCallback(() => {
     if (!currentCard || !effectiveAudioEnabled) return;
+    setAudioIssueMessage(null);
     setIsPlayingAudio(true);
-    speakThai(currentCard.thai, () => {
-      setIsPlayingAudio(false);
-    });
+    speakThai(
+      currentCard.thai,
+      () => {
+        setIsPlayingAudio(false);
+      },
+      0.95,
+      { force: true }
+    );
     // Safety fallback timer
     setTimeout(() => setIsPlayingAudio(false), 2000);
   }, [currentCard, effectiveAudioEnabled]);
@@ -136,6 +171,7 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
       onToggleAudioEnabled(true);
     }
     if (currentCard) {
+      setAudioIssueMessage(null);
       setIsPlayingAudio(true);
       speakThai(
         currentCard.thai,
@@ -149,16 +185,18 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
     }
   };
 
-  // Autoplay audio on new card
+  // Autoplay audio on new card (skipped if already triggered synchronously in handleNext tap)
   useEffect(() => {
     if (currentCard && !isCompleted) {
       setSelectedOptionIndex(null);
       setIsAnswered(false);
+      setAudioIssueMessage(null);
       if (!effectiveAudioEnabled) return;
-      // Small delay for smooth mounting transition
+      if (lastSpokenIndexRef.current === currentIndex) return;
+      lastSpokenIndexRef.current = currentIndex;
       const timer = setTimeout(() => {
         handlePlayAudio();
-      }, 250);
+      }, 200);
       return () => clearTimeout(timer);
     }
   }, [currentIndex, currentCard, isCompleted, effectiveAudioEnabled, handlePlayAudio]);
@@ -190,10 +228,23 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
     }
   };
 
-  // Next card handler
+  // Next card handler - speak synchronously inside click tap to preserve mobile UserActivation
   const handleNext = () => {
     if (currentIndex + 1 < cards.length) {
-      setCurrentIndex((prev) => prev + 1);
+      const nextIdx = currentIndex + 1;
+      const nextCard = cards[nextIdx];
+      if (effectiveAudioEnabled && nextCard) {
+        lastSpokenIndexRef.current = nextIdx;
+        setIsPlayingAudio(true);
+        speakThai(
+          nextCard.thai,
+          () => setIsPlayingAudio(false),
+          0.95,
+          { force: true }
+        );
+        setTimeout(() => setIsPlayingAudio(false), 2000);
+      }
+      setCurrentIndex(nextIdx);
     } else {
       setIsCompleted(true);
     }
@@ -408,6 +459,11 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
             <h2 className="text-lg font-bold text-white tracking-tight">
               Höre genau hin
             </h2>
+            {audioIssueMessage && (
+              <p className="mt-2 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-1.5 leading-snug">
+                {audioIssueMessage}
+              </p>
+            )}
             <p className="text-xs text-[#8E8E93] mt-1">
               Tippe auf den Button oder drücke <kbd className="px-1.5 py-0.5 rounded bg-[#2C2C2E] border border-[#3A3A3D] text-[10px] text-white font-mono">R</kbd> zum Wiederholen
             </p>
